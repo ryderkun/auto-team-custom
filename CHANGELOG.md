@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 - 2026-12-11
+
+- Added configurable `quotaCheckReauthMode` (`off` / `protocol` / `auto`, default `off`) in settings and MCP `update_settings` so Team quota checks can optionally recover 401 authorizations via OAuth re-login with retry backoff (without deadlocking the child auth queue or launching browsers in `protocol` mode).
+- Restored one-click direct Sub2API JSON download shortcuts for Free and Team scopes alongside the selective Account Exports view.
+- Added one-click banned-only local account cleanup (`bannedOnly: true`) in Free account management to safely purge banned accounts without affecting normal accounts.
+- Added optional `TEAM_ROTATION_DEFAULT_AUTO_REFILL` environment variable to override initial `autoRefill` state on fresh deployments.
+
 ## 0.2.2 - 2026-10-11
 
 - Allow failed Team token refreshes to be retried without treating a generic 403 as revoked authorization.

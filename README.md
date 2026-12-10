@@ -88,6 +88,7 @@ npm run server
 - 状态文件默认使用 `data/.state-key` 加密；非本机监听必须设置独立的 `TEAM_ROTATION_DATA_KEY`（32 字节 Base64、64 位十六进制或高强度口令），并单独备份该密钥。密钥丢失后无法解密状态数据。
 - 跨域前端通过 `TEAM_ROTATION_ALLOWED_ORIGINS` 配置允许来源，多个来源使用逗号分隔。默认只允许同源以及本机 Vite 开发地址。
 - MCP 认证机制不受管理台登录影响：默认复用 `TEAM_ROTATION_API_TOKEN`，也可以单独设置 `MCP_AUTH_TOKEN`。远程部署仍应在 HTTPS 反向代理后使用。
+- 首次启动默认关闭自动化（`autoRefill: false`）；如需无人值守部署开箱自动开启，可设置环境变量 `TEAM_ROTATION_DEFAULT_AUTO_REFILL=true`。额度检测 401 自动重登默认关闭（`quotaCheckReauthMode: "off"`），可在“设置”或 MCP `update_settings` 中切换为 `protocol`（纯协议静默重登）或 `auto`（含已启用的 Roxy）。
 
 ## Agent MCP 接入
 

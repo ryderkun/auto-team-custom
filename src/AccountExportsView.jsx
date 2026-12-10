@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileJson, RefreshCw, Search, Trash2 } from 'lucide-react';
 import './account-exports.css';
 
-export default function AccountExportsView({ apiRequest, mothers, localAccounts = [], initialFilter, notify, onDeleteAccounts, onRefreshAccounts, deletionBusy = false }) {
+export default function AccountExportsView({ apiRequest, mothers, localAccounts = [], initialFilter, notify, onDeleteAccounts, onQuickExportFree, onQuickExportTeam, onRefreshAccounts, deletionBusy = false }) {
   const [accounts, setAccounts] = useState([]);
   const [scope, setScope] = useState(initialFilter.scope || 'all');
   const [motherId, setMotherId] = useState(initialFilter.motherId || '');
@@ -140,6 +140,8 @@ export default function AccountExportsView({ apiRequest, mothers, localAccounts 
       <div><h2>选择要导出的账号</h2><p>仅显示已获取完整 JSON 的账号；同一邮箱在不同空间的授权可分别选择。</p></div>
       <div className="toolbar-actions">
         <button className="button ghost" disabled={loading || changing} onClick={() => setReload((current) => current + 1)}><RefreshCw size={15} className={loading ? 'button-spinner' : ''} />刷新列表</button>
+        {onQuickExportFree && (scope === 'all' || scope === 'free') && <button className="button ghost" disabled={unavailable} onClick={() => onQuickExportFree()} title="跳过勾选，直接下载全部可导出的 Free Sub2API JSON"><Download size={15} />直下全量 Free</button>}
+        {onQuickExportTeam && (scope === 'all' || scope === 'team') && <button className="button ghost" disabled={unavailable} onClick={() => onQuickExportTeam(motherId || null)} title={motherId ? '跳过勾选，直接下载所选 Team 的 Sub2API JSON' : '跳过勾选，直接下载全部 Team 的 Sub2API JSON'}><Download size={15} />{motherId ? '直下当前 Team' : '直下全量 Team'}</button>}
         <button className="button primary" disabled={!selected.length || unavailable} onClick={downloadSelected}><Download size={15} />{exporting ? '正在导出' : `导出已选 (${selected.length})`}</button>
         <button className="button danger" disabled={!deletableIds.length || unavailable || deletionBusy || !onDeleteAccounts} title="按账号去重删除本地记录及其全部 JSON；仍在 Team 的成员和母号会保留" onClick={deleteSelected}><Trash2 size={15} />{deleting ? '正在核验删除' : `删除已选 (${deletableIds.length})`}</button>
       </div>

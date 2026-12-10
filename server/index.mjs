@@ -27,6 +27,7 @@ import { buildAccountExportCandidates, selectAccountExports } from './account-ex
 import { createConcurrencyQueue } from './concurrency-queue.mjs';
 import { MotherVaultError, createMotherVaultRecord, exportMotherVaultRecords, fullMotherVaultRecord, importMotherVaultRecords, publicMotherVaultRecord, selectMotherVaultRecords, updateMotherVaultRecord } from './mother-vault.mjs';
 import { MailboxVaultError, createMailboxVaultRecord, exportMailboxVaultRecords, fullMailboxVaultRecord, importMailboxVaultRecords, markMailboxVaultRecordsExported, publicMailboxVaultRecord, selectMailboxVaultRecords, updateMailboxVaultRecord } from './mailbox-vault.mjs';
+import { defaultAutoRefillFromEnv, normalizeQuotaCheckReauthMode, quotaCheckReauthOptions } from './quota-reauth-policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = path.resolve(process.env.TEAM_ROTATION_DATA_DIR || path.join(root, 'data'));
@@ -53,7 +54,8 @@ const { version: currentVersion } = JSON.parse(await readFile(path.join(root, 'p
 const emptyState = {
   version: 1,
   settings: {
-    autoRefill: false,
+    autoRefill: defaultAutoRefillFromEnv(),
+    quotaCheckReauthMode: 'off',
     threshold: 10,
     checkInterval: 60,
     kickOnExhausted: true,
@@ -245,6 +247,7 @@ state.settings.delayedKickEnabled = state.settings.delayedKickEnabled === true;
 state.settings.delayedKickMinutes = normalizeDelayedKickMinutes(state.settings.delayedKickMinutes);
 state.settings.concurrency = normalizeConcurrency(state.settings.concurrency);
 state.settings.joinMode = normalizeJoinMode(state.settings.joinMode);
+state.settings.quotaCheckReauthMode = normalizeQuotaCheckReauthMode(state.settings.quotaCheckReauthMode);
 const storedProxyTimeout = Number(state.settings.proxy?.timeoutMs);
 const storedProxyRetries = Number(state.settings.proxy?.maxRetries);
 const storedProxyEntries = (Array.isArray(state.settings.proxy?.entries) ? state.settings.proxy.entries : []).flatMap((entry) => {
@@ -4560,11 +4563,21 @@ async function acquireTeamAuth(mother, child, options = {}) {
   if (!child) return acquireTeamAuthInternal(mother, child, options);
   const id = child.id;
   childTeamAuthOperations.set(id, (childTeamAuthOperations.get(id) || 0) + 1);
+  const execute = () => options.manual === true
+    ? acquireTeamAuthInternal(mother, child, options)
+    : withChildAuthorizationNetwork(child, options.browserLogin, () => acquireTeamAuthInternal(mother, child, options));
+  if (options.inChildAuthQueue === true) {
+    try {
+      return await execute();
+    } finally {
+      const pending = childTeamAuthOperations.get(id) - 1;
+      if (pending) childTeamAuthOperations.set(id, pending);
+      else childTeamAuthOperations.delete(id);
+    }
+  }
   const key = String(child.id || child.email || 'unknown');
   const previous = childAuthQueues.get(key) || Promise.resolve();
-  const current = previous.catch(() => {}).then(() => options.manual === true
-    ? acquireTeamAuthInternal(mother, child, options)
-    : withChildAuthorizationNetwork(child, options.browserLogin, () => acquireTeamAuthInternal(mother, child, options)));
+  const current = previous.catch(() => {}).then(execute);
   childAuthQueues.set(key, current);
   try {
     return await current;
@@ -4882,8 +4895,9 @@ function canAutoPushRenewedTeamJson(mother) {
     && (Number.isFinite(groupId) && groupId > 0 || Boolean(String(config.groupName || '').trim()));
 }
 
-// Quota checks may refresh existing Team authorization, but must never log in.
-async function renewUnauthorizedTeamToken(mother, child) {
+// Quota checks always try existing refresh tokens first; credential OAuth
+// re-login only runs when explicitly enabled via quotaCheckReauthMode.
+async function renewUnauthorizedTeamToken(mother, child, { allowCredentialLogin = false, browserLogin = false, inChildAuthQueue = false } = {}) {
   if (!mother?.accountId || !child) return { ok: false, status: 400, message: 'workspace_id_or_child_missing', freeRefreshed: false };
   const workspaceId = String(mother.accountId).trim();
   const stored = workspaceTokenFor(child, workspaceId) || workspaceTokenFor(child, mother.team);
@@ -4922,7 +4936,43 @@ async function renewUnauthorizedTeamToken(mother, child) {
     }
   }
 
-  return { ok: false, status: 401, code: 'team_token_refresh_failed', message: 'Team 授权无法刷新，请到 Free 账号管理重新获取 Team JSON；额度检测不会启动登录流程', freeRefreshed: false, credentialLogin: false, credentialLoginAttempted: false };
+  if (!allowCredentialLogin) {
+    return { ok: false, status: 401, code: 'team_token_refresh_failed', message: 'Team 授权无法刷新，请到 Free 账号管理重新获取 Team JSON；额度检测不会启动登录流程', freeRefreshed: false, credentialLogin: false, credentialLoginAttempted: false };
+  }
+  if (!hasTeamLoginCredentials(child) && !(browserLogin && child.email && child.password)) {
+    return { ok: false, status: 401, code: 'team_token_refresh_failed', message: 'Team 授权无法刷新且缺少自动重登凭据（邮箱、密码或 2FA）', freeRefreshed: false, credentialLogin: false, credentialLoginAttempted: false };
+  }
+  const backoff = activeTeamAuthBackoff(child, mother.team);
+  if (backoff) {
+    return { ok: false, status: 429, code: 'team_auth_retry_backoff', message: `Team OAuth 自动重登正在退避：${backoff.message}`, retryAfter: backoff.retryAfter, freeRefreshed: false, credentialLogin: false, credentialLoginAttempted: false };
+  }
+  const teamOAuth = await acquireTeamAuth(mother, child, { force: true, browserLogin, inChildAuthQueue });
+  if (!teamOAuth.ok) {
+    return {
+      ok: false,
+      status: teamOAuth.status || 502,
+      code: teamOAuth.code || 'team_oauth_refresh_failed',
+      message: teamOAuth.message || 'team_oauth_refresh_failed',
+      freeRefreshed: false,
+      credentialLogin: false,
+      credentialLoginAttempted: true,
+      needsInput: Boolean(teamOAuth.needsInput),
+      browserRequired: Boolean(teamOAuth.browserRequired),
+      authUrl: teamOAuth.authUrl || null,
+    };
+  }
+  const workspaceToken = workspaceTokenFor(child, workspaceId);
+  if (!workspaceToken?.accessToken) {
+    return { ok: false, status: 502, message: 'renewed_workspace_token_missing', freeRefreshed: false, credentialLogin: true, credentialLoginAttempted: true };
+  }
+  if (childIsWorkspaceOwner(child, mother) || childMatchesKnownTeamOwner(child, mother)) {
+    upsertTeamOwnerFromChild(mother, child, workspaceId, workspaceToken);
+  }
+  const fallbackMessage = teamOAuth.oauthFallback ? `，Sub2API OAuth 不可用时已自动回退本地 OAuth（${teamOAuth.oauthFallback.code}）` : '';
+  const syncMessage = teamOAuth.sub2api && !teamOAuth.sub2api.synced ? `，Sub2API 同步未完成：${teamOAuth.sub2api.message || 'unknown_error'}` : '';
+  addHistory('刷新 Team JSON', `${child.email} 已重新完成 OAuth 登录并选择 ${mother.team}${fallbackMessage}${syncMessage}`, teamOAuth.partial ? 'partial' : 'success');
+  await persist();
+  return { ok: true, status: 200, message: 'team_token_renewed', source: 'team_oauth_email_password_2fa', freeRefreshed: false, credentialLogin: true, credentialLoginAttempted: true, partial: Boolean(teamOAuth.partial), oauthFallback: teamOAuth.oauthFallback || null, sub2api: teamOAuth.sub2api || null };
 }
 
 async function pushRenewedTeamJson(mother, { emails = [], mode = 'create_only' } = {}) {
@@ -4948,8 +4998,13 @@ async function pushRenewedTeamJson(mother, { emails = [], mode = 'create_only' }
 async function checkTeam(motherId, { childIds = [] } = {}) {
   const mother = findMother(motherId);
   if (!mother) return { ok: false, status: 404, message: 'mother_not_found' };
-  const managerRecovery = await recoverTeamManagerToken(mother, { allowCredentialLogin: false });
+  const reauth = quotaCheckReauthOptions(state.settings);
+  let managerRecovery = await recoverTeamManagerToken(mother, { allowCredentialLogin: false });
   let workspace = await syncMotherWorkspace(mother, { allowCredentialLogin: false }).catch((error) => ({ ok: false, message: error?.message || 'workspace_sync_failed', members: [] }));
+  if (reauth.allowCredentialLogin && !workspace.ok && isOpenAiAuthFailure(workspace)) {
+    workspace = await syncMotherWorkspace(mother, { allowCredentialLogin: true }).catch((error) => ({ ok: false, message: error?.message || 'workspace_sync_failed', members: [] }));
+    managerRecovery = { ok: workspace.ok, status: workspace.status, source: workspace.ok ? 'workspace_401_recovery' : null };
+  }
   const selectedChildren = new Set(Array.isArray(childIds) ? childIds.map(String) : []);
   const members = state.children.filter((child) => (!selectedChildren.size || selectedChildren.has(String(child.id)))
     && isChildMemberOfTeam(child, mother.team)
@@ -4981,7 +5036,11 @@ async function checkTeam(motherId, { childIds = [] } = {}) {
       }
       const livenessBanMessage = liveness?.banned ? explicitAccountBanMessage(liveness) || 'OpenAI 账号已被停用或封禁' : '';
       if (!initialBanMessage && !livenessBanMessage && isOpenAiAuthFailure(result)) {
-        tokenRecovery = await renewUnauthorizedTeamToken(mother, child);
+        tokenRecovery = await renewUnauthorizedTeamToken(mother, child, {
+          allowCredentialLogin: reauth.allowCredentialLogin,
+          browserLogin: reauth.allowBrowserLogin,
+          inChildAuthQueue: true,
+        });
         if (tokenRecovery.ok) {
           const renewedToken = workspaceTokenFor(child, mother.accountId) || workspaceTokenFor(child, mother.team);
           result = await probeUsage(renewedToken?.accessToken || '', mother.accountId);
@@ -7806,7 +7865,7 @@ const mcpTools = [
   { name: 'refill_team', description: '对一个 Team 按当前踢出条件移除账号并从待加入池补位。', inputSchema: { type: 'object', properties: { teamId: { type: 'string', description: 'Team 记录 id、accountId 或 team id。' } }, required: ['teamId'], additionalProperties: false } },
   { name: 'refill_all_teams', description: '对所有已配置真实凭据的 Team 执行移除和补位。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'acquire_missing_free_json', description: '按全局并发设置，为所有尚无可导出 JSON 的 Free 账号获取 AT/RT。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'update_settings', description: '更新自动补位、加入方式、账号角色、额度预警阈值、检测周期、并发数和自动踢出窗口。', inputSchema: { type: 'object', properties: { autoRefill: { type: 'boolean' }, joinMode: { type: 'string', enum: ['request', 'invite'] }, promoteJoinedAccounts: { type: 'boolean' }, threshold: { type: 'number', minimum: 1, maximum: 100 }, checkInterval: { type: 'number', minimum: 30 }, concurrency: { type: 'integer', minimum: 1, maximum: 10 }, kickWindow: { type: 'string', enum: ['5h', '7d', 'time'] }, kickAfterHours: { type: 'number', minimum: 1, maximum: 720 }, delayedKickEnabled: { type: 'boolean' }, delayedKickMinutes: { type: 'integer', minimum: 1, maximum: 1440 } }, additionalProperties: false } },
+  { name: 'update_settings', description: '更新自动补位、额度检测自动重登模式、加入方式、账号角色、额度预警阈值、检测周期、并发数和自动踢出窗口。', inputSchema: { type: 'object', properties: { autoRefill: { type: 'boolean' }, quotaCheckReauthMode: { type: 'string', enum: ['off', 'protocol', 'auto'] }, joinMode: { type: 'string', enum: ['request', 'invite'] }, promoteJoinedAccounts: { type: 'boolean' }, threshold: { type: 'number', minimum: 1, maximum: 100 }, checkInterval: { type: 'number', minimum: 30 }, concurrency: { type: 'integer', minimum: 1, maximum: 10 }, kickWindow: { type: 'string', enum: ['5h', '7d', 'time'] }, kickAfterHours: { type: 'number', minimum: 1, maximum: 720 }, delayedKickEnabled: { type: 'boolean' }, delayedKickMinutes: { type: 'integer', minimum: 1, maximum: 1440 } }, additionalProperties: false } },
 ];
 
 function mcpAuthOk(req) {
@@ -7878,6 +7937,7 @@ async function mcpCallTool(name, args = {}) {
     const previousDelayedKickEnabled = state.settings.delayedKickEnabled;
     const previousDelayedKickMinutes = state.settings.delayedKickMinutes;
     if (input.autoRefill !== undefined) state.settings.autoRefill = Boolean(input.autoRefill);
+    if (input.quotaCheckReauthMode !== undefined) state.settings.quotaCheckReauthMode = normalizeQuotaCheckReauthMode(input.quotaCheckReauthMode, state.settings.quotaCheckReauthMode);
     if (input.joinMode !== undefined) state.settings.joinMode = normalizeJoinMode(input.joinMode);
     if (input.promoteJoinedAccounts !== undefined) state.settings.promoteJoinedAccounts = Boolean(input.promoteJoinedAccounts);
     if (input.threshold !== undefined) state.settings.threshold = Math.min(100, Math.max(1, Number(input.threshold) || state.settings.threshold));
@@ -8134,10 +8194,11 @@ async function handleApi(req, res, url) {
     const previousKickWindow = state.settings.kickWindow;
     const previousDelayedKickEnabled = state.settings.delayedKickEnabled;
     const previousDelayedKickMinutes = state.settings.delayedKickMinutes;
-    const allowed = ['autoRefill', 'joinMode', 'promoteJoinedAccounts', 'threshold', 'checkInterval', 'concurrency', 'kickOnExhausted', 'kickWindow', 'kickAfterHours', 'delayedKickEnabled', 'delayedKickMinutes'];
+    const allowed = ['autoRefill', 'quotaCheckReauthMode', 'joinMode', 'promoteJoinedAccounts', 'threshold', 'checkInterval', 'concurrency', 'kickOnExhausted', 'kickWindow', 'kickAfterHours', 'delayedKickEnabled', 'delayedKickMinutes'];
     for (const key of allowed) {
       if (body[key] === undefined) continue;
       if (key === 'autoRefill' || key === 'promoteJoinedAccounts' || key === 'kickOnExhausted') state.settings[key] = Boolean(body[key]);
+      else if (key === 'quotaCheckReauthMode') state.settings.quotaCheckReauthMode = normalizeQuotaCheckReauthMode(body[key], state.settings.quotaCheckReauthMode);
       else if (key === 'joinMode') state.settings.joinMode = normalizeJoinMode(body[key]);
       else if (key === 'delayedKickEnabled') state.settings[key] = body[key] === true;
       else if (key === 'kickWindow') state.settings.kickWindow = normalizeKickWindow(body[key], state.settings.kickWindow);

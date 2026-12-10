@@ -667,6 +667,7 @@ function App({ onLogout }) {
   const [importFileName, setImportFileName] = useState('');
   const [importAccounts, setImportAccounts] = useState(null);
   const [autoRefill, setAutoRefill] = useState(false);
+  const [quotaCheckReauthMode, setQuotaCheckReauthMode] = useState('off');
   const [threshold, setThreshold] = useState(10);
   const [checkInterval, setCheckInterval] = useState(60);
   const [concurrency, setConcurrency] = useState(3);
@@ -752,6 +753,7 @@ function App({ onLogout }) {
           setKickAfterHours(Math.min(720, Math.max(1, Number(payload.settings.kickAfterHours) || 12)));
           setDelayedKickEnabled(payload.settings.delayedKickEnabled === true);
           setDelayedKickMinutes(Math.min(1440, Math.max(1, Number(payload.settings.delayedKickMinutes) || 10)));
+          setQuotaCheckReauthMode(['off', 'protocol', 'auto'].includes(payload.settings.quotaCheckReauthMode) ? payload.settings.quotaCheckReauthMode : 'off');
           const nextJoinMode = payload.settings.joinMode === 'invite' ? 'invite' : 'request';
           setJoinMode(nextJoinMode);
           setEffectiveJoinMode(nextJoinMode);
@@ -972,6 +974,7 @@ function App({ onLogout }) {
         setKickAfterHours(Math.min(720, Math.max(1, Number(payload.settings.kickAfterHours) || 12)));
         setDelayedKickEnabled(payload.settings.delayedKickEnabled === true);
         setDelayedKickMinutes(Math.min(1440, Math.max(1, Number(payload.settings.delayedKickMinutes) || 10)));
+        setQuotaCheckReauthMode(['off', 'protocol', 'auto'].includes(payload.settings.quotaCheckReauthMode) ? payload.settings.quotaCheckReauthMode : 'off');
         const nextJoinMode = payload.settings.joinMode === 'invite' ? 'invite' : 'request';
         setJoinMode(nextJoinMode);
         setEffectiveJoinMode(nextJoinMode);
@@ -1043,13 +1046,14 @@ function App({ onLogout }) {
       const teamResults = allTeams ? (result.teams || []) : [result];
       const quotaResults = teamResults.flatMap((team) => team.results || []);
       const recovered = quotaResults.filter((item) => item.tokenRecovery?.ok && item.ok === true).length;
+      const relogged = quotaResults.filter((item) => item.tokenRecovery?.ok && item.tokenRecovery?.credentialLogin && item.ok === true).length;
       const waitingForLogin = quotaResults.filter((item) => item.authorizationRequired).length;
       const managerNeedsLogin = teamResults.some((team) => team.managerAuthorizationRequired);
-      const recoveryDetail = `${recovered ? `；已刷新 ${recovered} 个账号的现有 Team 授权` : ''}${waitingForLogin || managerNeedsLogin
+      const recoveryDetail = `${recovered ? `；已刷新 ${recovered} 个账号的 Team 授权${relogged ? `（含自动重登 ${relogged} 个）` : ''}` : ''}${waitingForLogin || managerNeedsLogin
         ? `；${waitingForLogin ? `${waitingForLogin} 个账号` : 'Team 管理账号'}授权缺失或无法刷新，请到 Free 账号管理获取 Team JSON`
         : ''}`;
       if (result.ok === false) { const message = `${allTeams ? '多 Team 检测部分失败' : '检测部分失败'}，已检查 ${allTeams ? `${result.succeeded || 0}/${result.teamCount || mothers.length} 个 Team，` : ''}${checked} 个账号${recoveryDetail}`; finishTask(taskId, 'partial', message, result); notify(message, 'error'); }
-      else { const message = `${allTeams ? `全部 ${result.teamCount || mothers.length} 个 Team` : '检测'}完成，已检查 ${checked} 个账号`; finishTask(taskId, 'completed', message, result); notify(message); }
+      else { const message = `${allTeams ? `全部 ${result.teamCount || mothers.length} 个 Team` : '检测'}完成，已检查 ${checked} 个账号${recovered ? `；已恢复 ${recovered} 个 Team 授权${relogged ? `（含自动重登 ${relogged} 个）` : ''}` : ''}`; finishTask(taskId, 'completed', message, result); notify(message); }
     } catch (error) {
       finishTask(taskId, 'failed', `检测失败：${error.message}`);
       setProgress(0); notify(`额度检测失败：${error.message}`, 'error');
@@ -1168,7 +1172,7 @@ function App({ onLogout }) {
     try {
       await apiRequest('/api/settings', {
         method: 'PATCH',
-        body: JSON.stringify({ autoRefill, promoteJoinedAccounts, threshold: Number(threshold), checkInterval: Number(checkInterval), concurrency: Number(concurrency), kickWindow, kickAfterHours: Number(kickAfterHours), delayedKickEnabled, delayedKickMinutes: Number(delayedKickMinutes), joinMode }),
+        body: JSON.stringify({ autoRefill, quotaCheckReauthMode, promoteJoinedAccounts, threshold: Number(threshold), checkInterval: Number(checkInterval), concurrency: Number(concurrency), kickWindow, kickAfterHours: Number(kickAfterHours), delayedKickEnabled, delayedKickMinutes: Number(delayedKickMinutes), joinMode }),
       });
       await refreshState(false);
       notify('自动化设置已保存');
@@ -1719,12 +1723,45 @@ function App({ onLogout }) {
     setView('exports');
   }
 
+  function downloadJsonPayload(payload, filename) {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function exportSub2Api() {
     openAccountExports('free');
   }
 
   function exportTeamSub2Api(motherId = null) {
     openAccountExports('team', typeof motherId === 'string' ? motherId : '');
+  }
+
+  async function quickExportSub2Api() {
+    try {
+      const payload = await apiRequest('/api/sub2api/export', { method: 'POST', body: JSON.stringify({}) });
+      const count = Array.isArray(payload.accounts) ? payload.accounts.length : 0;
+      if (!count) { notify('暂无可导出的 Free 账号 JSON', 'info'); return; }
+      downloadJsonPayload(payload, 'sub2api-accounts.json');
+      notify(`已一键导出 ${count} 个 Free 账号的 Sub2API JSON`);
+    } catch (error) { notify(`Free JSON 导出失败：${error.message}`, 'error'); }
+  }
+
+  async function quickExportTeamSub2Api(motherId = null) {
+    const targetId = typeof motherId === 'string' && motherId.trim() ? motherId.trim() : null;
+    try {
+      const payload = await apiRequest('/api/sub2api/team-export', { method: 'POST', body: JSON.stringify(targetId ? { motherId: targetId } : {}) });
+      const count = Array.isArray(payload.accounts) ? payload.accounts.length : 0;
+      if (!count) { notify('暂无可导出的 Team 账号 JSON', 'info'); return; }
+      downloadJsonPayload(payload, targetId ? 'sub2api-team-account.json' : 'sub2api-team-accounts.json');
+      notify(`已一键导出 ${count} 个 Team 账号的 Sub2API JSON`);
+    } catch (error) { notify(`Team JSON 导出失败：${error.message}`, 'error'); }
   }
 
   async function pushSub2Api() {
@@ -1922,7 +1959,7 @@ function App({ onLogout }) {
     } finally { localAccountDeletePending.current = false; }
   }
 
-  async function batchDeleteLocalAccounts(ids) {
+  async function batchDeleteLocalAccounts(ids, { bannedOnly = false } = {}) {
     const uniqueIds = [...new Set((ids || []).filter(Boolean))];
     if (!uniqueIds.length || localAccountDeletePending.current) return null;
     const accounts = uniqueIds.map((id) => children.find((item) => item.id === id));
@@ -1930,24 +1967,32 @@ function App({ onLogout }) {
       notify('所选账号的删除状态已变化，请重新选择可删除账号', 'error');
       return null;
     }
+    if (bannedOnly && accounts.some((account) => account?.banStatus !== 'banned' && account?.status !== 'banned')) {
+      notify('所选账号包含非封禁账号，请刷新列表后重试清理封禁账号', 'error');
+      return null;
+    }
     if (isProcessing || batchAcquire.loading || autoJson.starting || ['queued', 'running'].includes(autoJson.job?.status) || uniqueIds.some((id) => acquireStates[id]?.loading || memberRemovalPending.current.has(id))) {
       notify('账号操作正在进行，请等待完成后再批量删除', 'error');
       return null;
     }
-    if (!window.confirm(`确认删除以下 ${uniqueIds.length} 个账号的本地记录？\n\n${accounts.map((account) => account.email || account.id).join('\n')}\n\n会同时清除这些账号的全部本地 JSON，删除后无法恢复。后台会实时核验所有 Team，仍是成员或暂时无法核验的账号会跳过。`)) return null;
+    const confirmMessage = bannedOnly
+      ? `确认批量清理以下 ${uniqueIds.length} 个已封禁账号的本地记录？\n\n${accounts.map((account) => account.email || account.id).join('\n')}\n\n仅删除已封禁且不在任何 Team 中的账号，正常账号绝不会被删除。删除后无法恢复。`
+      : `确认删除以下 ${uniqueIds.length} 个账号的本地记录？\n\n${accounts.map((account) => account.email || account.id).join('\n')}\n\n会同时清除这些账号的全部本地 JSON，删除后无法恢复。后台会实时核验所有 Team，仍是成员或暂时无法核验的账号会跳过。`;
+    if (!window.confirm(confirmMessage)) return null;
     localAccountDeletePending.current = true;
     try {
-      const payload = await apiRequest('/api/children/batch-delete', { method: 'POST', body: JSON.stringify({ ids: uniqueIds, bannedOnly: false }) });
+      const payload = await apiRequest('/api/children/batch-delete', { method: 'POST', body: JSON.stringify({ ids: uniqueIds, bannedOnly }) });
       applyStatePayload(payload.state || payload, setChildren, setMothers, setServerTeams);
       // The deletion result remains authoritative if a later list refresh fails.
       await refreshState(false).catch(() => {});
       const deleted = payload.deleted?.length || 0;
       const skipped = payload.skipped?.length || 0;
-      notify(`批量删除完成：删除 ${deleted} 个${skipped ? `，跳过 ${skipped} 个账号（仍在 Team、待核验、操作中或状态不匹配）` : ''}`, skipped ? 'info' : 'success');
+      const prefix = bannedOnly ? '封禁账号清理完成' : '批量删除完成';
+      notify(`${prefix}：删除 ${deleted} 个${skipped ? `，跳过 ${skipped} 个账号（仍在 Team、待核验、操作中或状态不匹配）` : ''}`, skipped ? 'info' : 'success');
       return payload;
     } catch (error) {
       await refreshState(false).catch(() => {});
-      notify(`批量删除本地账号失败：${error.message}`, 'error');
+      notify(`${bannedOnly ? '批量清理封禁账号' : '批量删除本地账号'}失败：${error.message}`, 'error');
       return null;
     } finally { localAccountDeletePending.current = false; }
   }
@@ -1988,15 +2033,15 @@ function App({ onLogout }) {
       <div className="page-heading"><div><div className="breadcrumb"><span>我的工作区</span><ChevronRight size={14} /><strong>{view === 'run' ? '首页' : navItems.find((item) => item.id === view)?.label}</strong></div><h1>{view === 'run' ? 'Team 配额自动化' : navItems.find((item) => item.id === view)?.label}</h1><p>{view === 'run' ? '持续监控 Team 席位与账号额度，自动完成移除和补位。' : view === 'teams' ? '管理 Team 所有者、席位和当前成员。' : view === 'free' ? '维护账号凭据、加入过的 Team 和 Sub2API 状态。' : view === 'vault' ? '存放母号账号、密码、2FA、备注和备注时间。' : view === 'mailbox' ? '独立管理邮箱账号、密码和 2FA，批量导入与导出。' : view === 'integrations' ? '管理服务连接、代理池与 Roxy 自动授权参数。' : view === 'exports' ? '选择已保存的账号授权，按账号或 Team 导出 JSON。' : view === 'guide' ? '从导入账号到获取 Team JSON，按步骤完成配置与日常操作。' : '集中管理自动检测和操作记录。'}</p></div>{!['vault', 'mailbox', 'guide'].includes(view) && <div className="heading-actions"><span className={isRunning ? 'live-badge on' : 'live-badge'}><i />{isRunning ? 'Live' : 'Paused'}</span><button type="button" className="button ghost" onClick={toggleAutomation}>{isRunning ? <Pause size={15} /> : <Play size={15} />}{isRunning ? '暂停' : '自动化开启'}</button><button className="button primary" onClick={syncNow}><RefreshCw size={15} />同步进度</button></div>}</div>
 
       {view === 'run' && <RunView activeMother={activeMother} activeSeatStats={activeSeatStats} activeChildren={activeChildren} trackedChildren={trackedChildren} readyChildren={readyChildren} pendingTeamAuthChildren={pendingTeamAuthChildren} exhausted={exhausted} canRefillAll={anyExhausted || anyOpenSeat || anyPendingTeamAuth || kickWindow === 'time'} lowQuota={lowQuota} seatsOpen={seatsOpen} stage={stage} progress={progress} isRunning={isRunning} isProcessing={isProcessing} lastSync={lastSync} runCheck={runCheck} refillSeats={refillSeats} setShowMother={() => openMother(activeMother)} setSelectedTeam={setSelectedTeam} mothers={mothers} autoRefill={autoRefill} joinMode={effectiveJoinMode} />}
-      {view === 'teams' && <TeamManagementView teams={teamRecords} openTeam={openMother} openDetail={openTeamDetail} setShowImport={() => setShowImport(true)} exportTeamSub2Api={exportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} openBillingPreviews={openBillingPreviews} billingPreviewLoading={billingPreviewLoading} />}
+      {view === 'teams' && <TeamManagementView teams={teamRecords} openTeam={openMother} openDetail={openTeamDetail} setShowImport={() => setShowImport(true)} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} openBillingPreviews={openBillingPreviews} billingPreviewLoading={billingPreviewLoading} />}
       {view === 'vault' && <MotherVaultView apiRequest={apiRequest} notify={notify} />}
       {view === 'mailbox' && <MailboxVaultView apiRequest={apiRequest} notify={notify} />}
       {view === 'guide' && <UserGuideView onNavigate={(target) => { if (target === 'exports') openAccountExports(); else setView(target); window.scrollTo(0, 0); }} />}
-      {view === 'free' && <FreeAccountsView children={filteredAccounts} allChildren={accountRecords} mothers={mothers} loading={isProcessing} search={search} setSearch={setSearch} setShowImport={() => setShowImport(true)} addAccount={() => openAccount()} exportSub2Api={exportSub2Api} pushSub2Api={pushSub2Api} exportTeamSub2Api={exportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} removeChild={removeChild} deleteFreeAccount={deleteFreeAccount} batchDeleteLocalAccounts={batchDeleteLocalAccounts} openJsonImport={openJsonImport} editAccount={openAccount} acquireAccount={acquireAccount} submitAccountCallback={submitAccountCallback} generateTeamAuthLink={generateTeamAuthLink} teamAuthBusy={teamAuthBusy} acquireMissingFreeJson={acquireMissingFreeJson} acquireStates={acquireStates} batchAcquire={batchAcquire} concurrency={concurrency} autoJson={autoJson} startAutoJson={startAutoJson} jsonMotherId={jsonMotherId} setJsonMotherId={setJsonMotherId} roxyEnabled={integrations.roxy?.enabled === true} roxyConcurrency={integrations.roxy?.concurrency || 1} roxyConcurrencySaving={roxyConcurrencySaving} saveRoxyConcurrency={saveRoxyConcurrency} refreshTeamQuota={refreshTeamQuota} quotaRefreshStates={quotaRefreshStates} batchQuota={batchQuota} refreshAllTeamQuotas={refreshAllTeamQuotas} batchRemoval={batchRemoval} openBatchRemoval={(motherId) => setBatchRemovalDialog({ motherId })} />}
+      {view === 'free' && <FreeAccountsView children={filteredAccounts} allChildren={accountRecords} mothers={mothers} loading={isProcessing} search={search} setSearch={setSearch} setShowImport={() => setShowImport(true)} addAccount={() => openAccount()} exportSub2Api={exportSub2Api} quickExportSub2Api={quickExportSub2Api} pushSub2Api={pushSub2Api} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} removeChild={removeChild} deleteFreeAccount={deleteFreeAccount} batchDeleteLocalAccounts={batchDeleteLocalAccounts} openJsonImport={openJsonImport} editAccount={openAccount} acquireAccount={acquireAccount} submitAccountCallback={submitAccountCallback} generateTeamAuthLink={generateTeamAuthLink} teamAuthBusy={teamAuthBusy} acquireMissingFreeJson={acquireMissingFreeJson} acquireStates={acquireStates} batchAcquire={batchAcquire} concurrency={concurrency} autoJson={autoJson} startAutoJson={startAutoJson} jsonMotherId={jsonMotherId} setJsonMotherId={setJsonMotherId} roxyEnabled={integrations.roxy?.enabled === true} roxyConcurrency={integrations.roxy?.concurrency || 1} roxyConcurrencySaving={roxyConcurrencySaving} saveRoxyConcurrency={saveRoxyConcurrency} refreshTeamQuota={refreshTeamQuota} quotaRefreshStates={quotaRefreshStates} batchQuota={batchQuota} refreshAllTeamQuotas={refreshAllTeamQuotas} batchRemoval={batchRemoval} openBatchRemoval={(motherId) => setBatchRemovalDialog({ motherId })} />}
       {view === 'history' && <HistoryView history={history} page={historyPage} pageSize={historyPageSize} meta={historyMeta} loading={historyLoading} error={historyError} onPageChange={changeHistoryPage} onPageSizeChange={changeHistoryPageSize} onRetry={reloadHistory} onSelect={setSelectedHistory} />}
-      {view === 'settings' && <SettingsView autoRefill={autoRefill} setAutoRefill={setAutoRefill} promoteJoinedAccounts={promoteJoinedAccounts} setPromoteJoinedAccounts={setPromoteJoinedAccounts} joinMode={joinMode} setJoinMode={setJoinMode} threshold={threshold} setThreshold={setThreshold} checkInterval={checkInterval} setCheckInterval={setCheckInterval} concurrency={concurrency} setConcurrency={setConcurrency} kickWindow={kickWindow} setKickWindow={setKickWindow} kickAfterHours={kickAfterHours} setKickAfterHours={setKickAfterHours} delayedKickEnabled={delayedKickEnabled} setDelayedKickEnabled={setDelayedKickEnabled} delayedKickMinutes={delayedKickMinutes} setDelayedKickMinutes={setDelayedKickMinutes} saveSettings={saveSettings} versionInfo={versionInfo} />}
+      {view === 'settings' && <SettingsView autoRefill={autoRefill} setAutoRefill={setAutoRefill} quotaCheckReauthMode={quotaCheckReauthMode} setQuotaCheckReauthMode={setQuotaCheckReauthMode} promoteJoinedAccounts={promoteJoinedAccounts} setPromoteJoinedAccounts={setPromoteJoinedAccounts} joinMode={joinMode} setJoinMode={setJoinMode} threshold={threshold} setThreshold={setThreshold} checkInterval={checkInterval} setCheckInterval={setCheckInterval} concurrency={concurrency} setConcurrency={setConcurrency} kickWindow={kickWindow} setKickWindow={setKickWindow} kickAfterHours={kickAfterHours} setKickAfterHours={setKickAfterHours} delayedKickEnabled={delayedKickEnabled} setDelayedKickEnabled={setDelayedKickEnabled} delayedKickMinutes={delayedKickMinutes} setDelayedKickMinutes={setDelayedKickMinutes} saveSettings={saveSettings} versionInfo={versionInfo} />}
       {view === 'integrations' && <IntegrationsView integrations={integrations} openIntegration={setShowIntegration} proxy={proxySettings} openProxy={() => setShowProxy(true)} />}
-      {view === 'exports' && <AccountExportsView key={`${exportFilter.scope}:${exportFilter.motherId}`} apiRequest={apiRequest} mothers={mothers} localAccounts={children} initialFilter={exportFilter} notify={notify} onDeleteAccounts={batchDeleteLocalAccounts} onRefreshAccounts={() => refreshState(false)} deletionBusy={isProcessing || batchAcquire.loading || autoJson.starting || ['queued', 'running'].includes(autoJson.job?.status) || Object.values(acquireStates).some((item) => item?.loading)} />}
+      {view === 'exports' && <AccountExportsView key={`${exportFilter.scope}:${exportFilter.motherId}`} apiRequest={apiRequest} mothers={mothers} localAccounts={children} initialFilter={exportFilter} notify={notify} onDeleteAccounts={batchDeleteLocalAccounts} onQuickExportFree={quickExportSub2Api} onQuickExportTeam={quickExportTeamSub2Api} onRefreshAccounts={() => refreshState(false)} deletionBusy={isProcessing || batchAcquire.loading || autoJson.starting || ['queued', 'running'].includes(autoJson.job?.status) || Object.values(acquireStates).some((item) => item?.loading)} />}
     </main>
 
     {batchRemovalDialog && <Modal title="一键移除成员" className="bulk-member-removal-modal" onClose={() => { if (!batchRemovalPending.current) setBatchRemovalDialog(null); }}>
@@ -2012,7 +2057,7 @@ function App({ onLogout }) {
     {showIntegration === 'mailbox' && <IntegrationModal type="mailbox" config={integrations.mailbox} onClose={() => setShowIntegration(null)} onSave={(next) => saveIntegration('mailbox', next)} />}
     {showIntegration === 'roxy' && <Modal title="RoxyBrowser 配置" className="roxy-config-modal" onClose={() => setShowIntegration(null)}><RoxyIntegrationForm compact config={integrations.roxy || defaultRoxySettings} accounts={children} proxySettings={proxySettings} onSave={(next) => saveIntegration('roxy', next)} onCheck={(next) => apiRequest('/api/integrations/roxy/check', { method: 'POST', body: JSON.stringify({ roxy: next }) })} /></Modal>}
     {showProxy && <ProxyModal proxy={proxySettings} onClose={() => setShowProxy(false)} onSave={saveProxySettings} onAdd={addProxyEntries} onRemove={removeProxyEntry} onRemoveMany={removeProxyEntries} />}
-    {showTeamDetail && <TeamDetailModal team={teamRecords.find((item) => item.id === detailTeamId) || null} accounts={accountRecords} inviteTeamChildren={inviteTeamChildren} refreshInvitationCapacity={refreshInvitationCapacity} cancelTeamInvitation={cancelTeamInvitation} openTeamAccounts={openTeamAccounts} onClose={() => setShowTeamDetail(false)} runCheck={runCheck} refillSeats={refillSeats} setSelectedTeam={setSelectedTeam} openTeam={openMother} manageMother={openMotherManager} exportTeamSub2Api={exportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} updateMemberKickTimers={updateMemberKickTimers} submitAccountCallback={submitAccountCallback} automationEnabled={autoRefill && (teamRecords.find((item) => item.id === detailTeamId)?.mother?.rotationEnabled !== false)} kickWindow={kickWindow} kickAfterHours={kickAfterHours} delayedKickEnabled={delayedKickEnabled} joinMode={effectiveJoinMode} />}
+    {showTeamDetail && <TeamDetailModal team={teamRecords.find((item) => item.id === detailTeamId) || null} accounts={accountRecords} inviteTeamChildren={inviteTeamChildren} refreshInvitationCapacity={refreshInvitationCapacity} cancelTeamInvitation={cancelTeamInvitation} openTeamAccounts={openTeamAccounts} onClose={() => setShowTeamDetail(false)} runCheck={runCheck} refillSeats={refillSeats} setSelectedTeam={setSelectedTeam} openTeam={openMother} manageMother={openMotherManager} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} updateMemberKickTimers={updateMemberKickTimers} submitAccountCallback={submitAccountCallback} automationEnabled={autoRefill && (teamRecords.find((item) => item.id === detailTeamId)?.mother?.rotationEnabled !== false)} kickWindow={kickWindow} kickAfterHours={kickAfterHours} delayedKickEnabled={delayedKickEnabled} joinMode={effectiveJoinMode} />}
     {managedMotherId && <MotherManagerModal mother={mothers.find((item) => item.id === managedMotherId)} action={managerAction} onClose={() => setManagedMotherId(null)} onSave={(fields) => manageMother(managedMotherId, 'save', fields)} onProbe={() => manageMother(managedMotherId, 'probe')} onRecover={(fields) => manageMother(managedMotherId, 'recover', fields)} onDelete={() => deleteMother(managedMotherId)} />}
     {showBillingPreview && <BillingPreviewModal data={billingPreviewData} loading={billingPreviewLoading} error={billingPreviewError} onRefresh={loadBillingPreviews} onClose={() => setShowBillingPreview(false)} />}
     {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
@@ -2125,7 +2170,7 @@ function TeamHealthStatus({ mother }) {
   return <span className="team-health-status"><span className={`status-chip ${account === 'healthy' ? 'online' : account === 'banned' ? 'banned' : account === 'probe_blocked' ? 'warning' : ''}`} title={mother?.lastProbe?.message || '母号额度接口状态'}><i />{accountLabel}</span>{managementLabel && management !== 'ready' && <span className={`status-chip ${management === 'forbidden' ? 'banned' : 'warning'}`} title={[mother?.lastMembersProbe?.message, mother?.lastSubscriptionProbe?.message].filter(Boolean).join('；')}><i />{managementLabel}</span>}</span>;
 }
 
-function TeamManagementView({ teams, openTeam, openDetail, setShowImport, exportTeamSub2Api, pushTeamSub2Api, openBillingPreviews, billingPreviewLoading }) {
+function TeamManagementView({ teams, openTeam, openDetail, setShowImport, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, openBillingPreviews, billingPreviewLoading }) {
   const totalSeats = teams.reduce((sum, team) => sum + (Number(team.seats.total) || 0), 0);
   const usedSeats = teams.reduce((sum, team) => sum + (Number(team.seats.used) || 0), 0);
   const seatsKnown = teams.length && teams.every((team) => team.seats.used != null && team.seats.total != null);
@@ -2137,7 +2182,7 @@ function TeamManagementView({ teams, openTeam, openDetail, setShowImport, export
       <Metric label="同步状态" value={teams.length ? '已接入' : '未配置'} detail={teams.length ? '点击管理查看额度' : '添加 Team 后开始'} icon={Activity} tone="slate" />
     </section>
     <section className="content-panel team-list-panel">
-      <div className="content-toolbar"><div><h2>Team 管理</h2><p>按空间查看所有者、席位和当前成员；账号详情在管理弹窗中展示。</p></div><div className="toolbar-actions"><button className="button secondary" onClick={openBillingPreviews} disabled={!teams.length || billingPreviewLoading} title={teams.length ? '查询所有 Team 的到期时间与新增普通席位费用' : '请先添加 Team'}><Clock3 size={15} className={billingPreviewLoading ? 'button-spinner' : ''} />{billingPreviewLoading ? '查询中' : '临期 Team'}</button><button className="button ghost" onClick={() => exportTeamSub2Api()}><Download size={15} />导出 Team JSON</button><button className="button secondary" onClick={() => pushTeamSub2Api()}><ExternalLink size={15} />推送 Team</button><button className="button ghost" onClick={setShowImport}><ArrowDownToLine size={15} />导入账号</button><button className="button primary" onClick={() => openTeam()}><Plus size={15} />添加 Team</button></div></div>
+      <div className="content-toolbar"><div><h2>Team 管理</h2><p>按空间查看所有者、席位和当前成员；账号详情在管理弹窗中展示。</p></div><div className="toolbar-actions"><button className="button secondary" onClick={openBillingPreviews} disabled={!teams.length || billingPreviewLoading} title={teams.length ? '查询所有 Team 的到期时间与新增普通席位费用' : '请先添加 Team'}><Clock3 size={15} className={billingPreviewLoading ? 'button-spinner' : ''} />{billingPreviewLoading ? '查询中' : '临期 Team'}</button><button className="button ghost" onClick={() => quickExportTeamSub2Api()} title="直接下载全部 Team 的 Sub2API JSON"><Download size={15} />直下全量 Team JSON</button><button className="button ghost" onClick={() => exportTeamSub2Api()} title="打开账号导出页按需勾选导出"><FileText size={15} />选择导出</button><button className="button secondary" onClick={() => pushTeamSub2Api()}><ExternalLink size={15} />推送 Team</button><button className="button ghost" onClick={setShowImport}><ArrowDownToLine size={15} />导入账号</button><button className="button primary" onClick={() => openTeam()}><Plus size={15} />添加 Team</button></div></div>
       {!teams.length ? <div className="empty-state"><Users size={28} /><strong>还没有 Team 空间</strong><span>添加 Team 后会显示空间、所有者和席位。</span></div> : <div className="table-wrap team-list-wrap"><table className="data-table team-list-table"><thead><tr><th>Team 空间</th><th>所有者</th><th>席位</th><th>当前账号</th><th>今日轮转</th><th>状态</th><th>最后同步</th><th /></tr></thead><tbody>{teams.map((team) => {
         const status = team.mother.status || 'unconfigured';
         const statusLabel = status === 'online' ? '在线' : status === 'offline' ? '离线' : '未检测';
@@ -2193,7 +2238,7 @@ function TaskCenter({ tasks, open, onOpen, onClose }) {
   </>;
 }
 
-function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitationCapacity, cancelTeamInvitation, openTeamAccounts, onClose, runCheck, refillSeats, setSelectedTeam, openTeam, manageMother, exportTeamSub2Api, pushTeamSub2Api, updateMemberKickTimers, submitAccountCallback, automationEnabled, kickWindow, kickAfterHours, delayedKickEnabled, joinMode }) {
+function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitationCapacity, cancelTeamInvitation, openTeamAccounts, onClose, runCheck, refillSeats, setSelectedTeam, openTeam, manageMother, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, updateMemberKickTimers, submitAccountCallback, automationEnabled, kickWindow, kickAfterHours, delayedKickEnabled, joinMode }) {
   const [selectedChildIds, setSelectedChildIds] = useState([]);
   const [showInvite, setShowInvite] = useState(false);
   const [inviteBusy, setInviteBusy] = useState(false);
@@ -2288,7 +2333,7 @@ function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitation
     <div className="team-detail-top"><div><span className="kicker">TEAM SPACE</span><strong className="team-detail-name">{team.displayName}</strong><small className="team-sub2api-target">同步到 {team.mother.sub2apiIntegrationName || '未配置 Sub2API'}</small></div><div className="team-detail-actions"><TeamRotationStatus mother={team.mother} /><TeamHealthStatus mother={team.mother} /><button className="button primary compact-button" disabled={!team.mother.accountId && !team.mother.team} onClick={() => setShowInvite(true)}><Mail size={14} />邀请子号</button><button className="button secondary compact-button" onClick={() => manageMother(team.mother)}><KeyRound size={14} />管理母号</button><button className="button ghost compact-button" onClick={() => { onClose(); openTeam(team.mother); }}><Settings2 size={14} />编辑 Team</button></div></div>
     <div className="team-detail-summary"><div><span>所有者</span><OwnerEmails owners={team.owners} /><small>{team.owners?.length ? `${team.owners.length} 个所有者` : '未同步所有者'}</small></div><div><span>席位</span><strong>{team.seats.used == null || team.seats.total == null ? '--' : `${team.seats.used} / ${team.seats.total}`}</strong><small>{seatOpenLabel(team.seats)}</small>{team.seats.held > 0 && <small className="seat-held-label">暂留 {team.seats.held} 个 · 暂不可用</small>}{team.seats.reserved > 0 && <small className="seat-policy-label">待核验占位 {team.seats.reserved}</small>}<SeatTypeList types={team.seats.types} /><small className="seat-policy-label">默认席位：{defaultSeatTypeLabel(team.mother.defaultSeatType)}</small></div><div><span>今日轮转</span><strong>{daily.count} / {daily.limit}</strong><small>{daily.remaining ? `还可轮转 ${daily.remaining} 个账号` : '今日已达上限'}</small></div><div><span>最后同步</span><strong>{displayTime(team.lastSync)}</strong><small>{team.rows.length} 个当前账号</small></div></div>
     <RotationProgress progress={team.mother.rotationProgress} />
-    <div className="team-detail-toolbar"><div><h3>当前账号</h3><span>额度、身份和凭据状态 · {joinModeHint(joinMode, team.mother.email || '')}</span></div><div className="toolbar-actions"><button className="button ghost compact-button" onClick={() => exportTeamSub2Api(team.mother.id)}><Download size={14} />导出 JSON</button><button className="button secondary compact-button" onClick={() => pushTeamSub2Api(team.mother.id)}><ExternalLink size={14} />推送 Sub2API</button><button className="button ghost compact-button" onClick={() => { setSelectedTeam(team.id); runCheck(team.mother.id); }}><RefreshCw size={14} />检测额度</button><button className="button secondary compact-button" disabled={!team.mother.accountId && !team.mother.team} title={!team.mother.accountId && !team.mother.team ? '请先配置 Team ID' : `先同步席位，再从 Free 账号池并发补满空席位；${joinModeHint(joinMode, team.mother.email || '')}`} onClick={() => { setSelectedTeam(team.id); refillSeats(team.mother.id); }}><Sparkles size={14} />补满席位</button></div></div>
+    <div className="team-detail-toolbar"><div><h3>当前账号</h3><span>额度、身份和凭据状态 · {joinModeHint(joinMode, team.mother.email || '')}</span></div><div className="toolbar-actions"><button className="button ghost compact-button" onClick={() => quickExportTeamSub2Api(team.mother.id)} title="直接下载此 Team 的 Sub2API JSON"><Download size={14} />直下 JSON</button><button className="button ghost compact-button" onClick={() => exportTeamSub2Api(team.mother.id)} title="前往账号导出页按需勾选"><FileText size={14} />选择导出</button><button className="button secondary compact-button" onClick={() => pushTeamSub2Api(team.mother.id)}><ExternalLink size={14} />推送 Sub2API</button><button className="button ghost compact-button" onClick={() => { setSelectedTeam(team.id); runCheck(team.mother.id); }}><RefreshCw size={14} />检测额度</button><button className="button secondary compact-button" disabled={!team.mother.accountId && !team.mother.team} title={!team.mother.accountId && !team.mother.team ? '请先配置 Team ID' : `先同步席位，再从 Free 账号池并发补满空席位；${joinModeHint(joinMode, team.mother.email || '')}`} onClick={() => { setSelectedTeam(team.id); refillSeats(team.mother.id); }}><Sparkles size={14} />补满席位</button></div></div>
     <div className="member-timer-toolbar"><span><Clock3 size={14} />已选 {selectedChildIds.length} 个{activeTimerIds.length ? ` · ${activeTimerIds.length} 个倒计时中` : ''}{!automationEnabled && activeTimerIds.length ? ' · 自动轮转已暂停' : ''}</span><div><button className="button ghost compact-button" disabled={!selectedTimerIds.length || timerSaving} onClick={() => cancelTimers()}><X size={14} />取消倒计时{selectedTimerIds.length ? ` (${selectedTimerIds.length})` : ''}</button><button className="button secondary compact-button" disabled={!selectedChildIds.length || timerSaving} title="为选中账号设置退出时间；执行时始终保留至少一个 Team 成员" onClick={() => openTimerFor()}><Clock3 size={14} />启动倒计时{selectedChildIds.length ? ` (${selectedChildIds.length})` : ''}</button></div></div>
     <div className="table-wrap team-detail-table-wrap"><table className="data-table team-detail-table"><thead><tr><th className="timer-select-cell"><input type="checkbox" aria-label="选择全部可设置倒计时的账号" checked={allSelected} disabled={!selectableIds.length} ref={(node) => { if (node) node.indeterminate = someSelected && !allSelected; }} onChange={(event) => setSelectedChildIds(event.target.checked ? selectableIds : [])} /></th><th>账号</th><th>身份</th><th>5h 剩余</th><th>7d 剩余</th><th>登录凭据</th><th>Sub2API</th><th>{kickWindow === 'time' ? '加入时间 / 全局轮转' : '加入时间'}</th><th>额度延迟</th><th>手动退出</th></tr></thead><tbody>{rowDetails.map((item) => {
       const { row, account, email, joinedAt, memberSeatType, timer } = item;
@@ -2523,7 +2568,7 @@ function TeamJsonQuota({ workflow, account, onRefresh, refreshState, disabled, m
   </div>;
 }
 
-function FreeAccountsView({ children, allChildren, mothers, loading = false, search, setSearch, setShowImport, addAccount, exportSub2Api, pushSub2Api, exportTeamSub2Api, pushTeamSub2Api, removeChild, deleteFreeAccount, batchDeleteLocalAccounts, openJsonImport, editAccount, acquireAccount, submitAccountCallback, generateTeamAuthLink, teamAuthBusy = false, acquireMissingFreeJson, acquireStates, batchAcquire, concurrency, autoJson, startAutoJson, jsonMotherId, setJsonMotherId, roxyEnabled = false, roxyConcurrency = 1, roxyConcurrencySaving = false, saveRoxyConcurrency, refreshTeamQuota, quotaRefreshStates = {}, batchQuota, refreshAllTeamQuotas, batchRemoval, openBatchRemoval }) {
+function FreeAccountsView({ children, allChildren, mothers, loading = false, search, setSearch, setShowImport, addAccount, exportSub2Api, quickExportSub2Api, pushSub2Api, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, removeChild, deleteFreeAccount, batchDeleteLocalAccounts, openJsonImport, editAccount, acquireAccount, submitAccountCallback, generateTeamAuthLink, teamAuthBusy = false, acquireMissingFreeJson, acquireStates, batchAcquire, concurrency, autoJson, startAutoJson, jsonMotherId, setJsonMotherId, roxyEnabled = false, roxyConcurrency = 1, roxyConcurrencySaving = false, saveRoxyConcurrency, refreshTeamQuota, quotaRefreshStates = {}, batchQuota, refreshAllTeamQuotas, batchRemoval, openBatchRemoval }) {
   const [filter, setFilter] = useState('all');
   const [selectedAccountIds, setSelectedAccountIds] = useState([]);
   const [batchDeleting, setBatchDeleting] = useState(false);
@@ -2579,6 +2624,7 @@ function FreeAccountsView({ children, allChildren, mothers, loading = false, sea
   const automaticBusy = autoJson?.starting || ['queued', 'running'].includes(autoJson?.job?.status);
   const acquiring = automaticBusy || batchAcquire?.loading || teamAuthBusy || roxyConcurrencySaving || removing || batchDeleting || singleDeleting || loading;
   const selectableAccount = (account) => account.localDeletion?.eligible === true && !acquireStates?.[account.id]?.loading;
+  const deletableBannedIds = scopedAccounts.filter((account) => isBanned(account) && selectableAccount(account)).map((account) => account.id);
   const deletionHint = (account) => acquireStates?.[account.id]?.loading ? '此账号正在获取授权，请等待完成' : account.localDeletion?.message || '尚未取得删除状态，请刷新列表';
   const selectedSet = new Set(selectedAccountIds);
   const selectableVisibleIds = visible.filter(selectableAccount).map((account) => account.id);
@@ -2652,6 +2698,19 @@ function FreeAccountsView({ children, allChildren, mothers, loading = false, sea
     setBatchDeleting(true);
     try {
       if (await batchDeleteLocalAccounts(ids)) setSelectedAccountIds([]);
+    } finally { deletionPending.current = false; setBatchDeleting(false); }
+  }
+
+  async function deleteBannedAccounts() {
+    if (acquiring || deletionPending.current || !deletableBannedIds.length) return;
+    deletionPending.current = true;
+    setBatchDeleting(true);
+    try {
+      const payload = await batchDeleteLocalAccounts(deletableBannedIds, { bannedOnly: true });
+      if (payload) {
+        const deletedIds = new Set((payload.deleted || []).map((item) => item.id));
+        setSelectedAccountIds((current) => current.filter((id) => !deletedIds.has(id)));
+      }
     } finally { deletionPending.current = false; setBatchDeleting(false); }
   }
 
@@ -2846,13 +2905,16 @@ function FreeAccountsView({ children, allChildren, mothers, loading = false, sea
           <details className="account-tools-menu" ref={toolsMenuRef}>
             <summary className="button ghost" aria-label="更多账号功能"><MoreHorizontal size={16} />更多</summary>
             <div className="account-tools-options" onClick={(event) => { if (event.target.closest('button') && toolsMenuRef.current) toolsMenuRef.current.open = false; }}>
-              <button onClick={() => exportTeamSub2Api(targetMother.id)} disabled={!targetMother || batchDeleting || singleDeleting}><Download size={14} />导出目标 Team JSON</button>
+              <button onClick={() => quickExportTeamSub2Api(targetMother?.id || null)} disabled={batchDeleting || singleDeleting}><Download size={14} />{targetMother ? '一键直下目标 Team JSON' : '一键直下全量 Team JSON'}</button>
+              <button onClick={() => exportTeamSub2Api(targetMother.id)} disabled={!targetMother || batchDeleting || singleDeleting}><FileText size={14} />选择导出目标 Team JSON</button>
               <button onClick={() => pushTeamSub2Api(targetMother.id)} disabled={!targetMother || acquiring}><ExternalLink size={14} />推送目标 Team 到 Sub2API</button>
-              <button onClick={exportSub2Api} disabled={batchDeleting || singleDeleting}><Download size={14} />导出 Free JSON</button>
+              <button onClick={quickExportSub2Api} disabled={batchDeleting || singleDeleting}><Download size={14} />一键直下全量 Free JSON</button>
+              <button onClick={exportSub2Api} disabled={batchDeleting || singleDeleting}><FileText size={14} />选择导出 Free JSON</button>
               <button onClick={pushSub2Api} disabled={acquiring}><ExternalLink size={14} />推送 Free 到 Sub2API</button>
               <button onClick={() => acquireMissingFreeJson()} disabled={acquiring || !missingFreeJsonCount}><CloudDownload size={14} />批量获取 Free JSON（原方式）</button>
               <button onClick={() => acquireMissingFreeJson({ retryVerification: true })} disabled={acquiring || !retryVerificationCount}><RefreshCw size={14} />重试 Free 验证 ({retryVerificationCount})</button>
               <button onClick={() => setFilter('banned')}><ShieldAlert size={14} />查看封禁账号</button>
+              <button onClick={deleteBannedAccounts} disabled={acquiring || !deletableBannedIds.length}><Trash2 size={14} />一键清理封禁账号 ({deletableBannedIds.length})</button>
             </div>
           </details>
         </div>
@@ -2863,6 +2925,7 @@ function FreeAccountsView({ children, allChildren, mothers, loading = false, sea
           {selectedAccountIds.length > 0 && <button className="text-button" disabled={acquiring} onClick={() => setSelectedAccountIds([])}>清空选择</button>}
           <button className="button secondary compact-button" disabled={acquiring || batchQuota?.loading || !mothers.length} onClick={() => openBatchRemoval(targetMother?.id || '')} title="选择 Team 和成员，确认后批量移出，保留本地账号"><UserMinus size={14} />一键移除成员</button>
           <button className="button secondary compact-button" disabled={acquiring || batchQuota?.loading || !quotaCandidateCount} onClick={() => refreshAllTeamQuotas(targetMother?.id || '')} title={`刷新${targetMother ? teamDisplayName(targetMother) : '全部 Team'}已获取完整 JSON 的在团账号额度，不受勾选、搜索或状态筛选影响`}><RefreshCw size={14} className={batchQuota?.loading ? 'button-spinner' : ''} />{batchQuota?.loading ? `刷新额度 ${batchQuota.completed}/${batchQuota.total}` : `一键刷新额度 (${quotaCandidateCount})`}</button>
+          <button className="button ghost compact-button" disabled={!deletableBannedIds.length || acquiring} onClick={deleteBannedAccounts} title="仅批量删除已封禁且不在任何 Team 中的账号（bannedOnly），正常账号不会受影响"><ShieldAlert size={14} />清理封禁 ({deletableBannedIds.length})</button>
           <button className="button danger compact-button" disabled={!selectedAccountIds.length || acquiring} onClick={deleteSelected}><Trash2 size={14} />{batchDeleting ? '正在核验删除' : `删除已选 (${selectedAccountIds.length})`}</button>
         </div>
       </div>
@@ -3046,12 +3109,13 @@ function HistoryDetailModal({ item, onClose }) {
     <div className="modal-foot"><span className="muted">记录时间：{taskTime(item.time)}</span><button className="button ghost" onClick={onClose}>关闭</button></div>
   </Modal>;
 }
-function SettingsView({ autoRefill, setAutoRefill, promoteJoinedAccounts, setPromoteJoinedAccounts, joinMode, setJoinMode, threshold, setThreshold, checkInterval, setCheckInterval, concurrency, setConcurrency, kickWindow, setKickWindow, kickAfterHours, setKickAfterHours, delayedKickEnabled, setDelayedKickEnabled, delayedKickMinutes, setDelayedKickMinutes, saveSettings, versionInfo }) {
+function SettingsView({ autoRefill, setAutoRefill, quotaCheckReauthMode, setQuotaCheckReauthMode, promoteJoinedAccounts, setPromoteJoinedAccounts, joinMode, setJoinMode, threshold, setThreshold, checkInterval, setCheckInterval, concurrency, setConcurrency, kickWindow, setKickWindow, kickAfterHours, setKickAfterHours, delayedKickEnabled, setDelayedKickEnabled, delayedKickMinutes, setDelayedKickMinutes, saveSettings, versionInfo }) {
   const [showJoinHelp, setShowJoinHelp] = useState(false);
   return <section className="settings-layout">
     <section className="content-panel settings-panel">
       <div className="content-toolbar"><div><h2>自动化策略</h2><p>控制额度检测和自动补位行为。</p></div><span className={`status-chip ${autoRefill ? 'online' : 'cooldown'}`}><i />{autoRefill ? '已启用' : '已暂停'}</span></div>
       <div className="setting-row"><div><strong>自动补满席位</strong><p>检测到选定踢出条件满足时，自动移出账号并从待加入池补位。</p></div><Toggle checked={autoRefill} onChange={setAutoRefill} /></div>
+      <div className="setting-row"><div><strong>额度检测 401 自动重登</strong><p>{quotaCheckReauthMode === 'auto' ? 'RT 刷新失败时自动走 OAuth 重登恢复 Team JSON；若已启用 Roxy 则允许按并发启动 Roxy 窗口（带退避）。' : quotaCheckReauthMode === 'protocol' ? 'RT 刷新失败时仅走纯协议静默 OAuth 重登恢复 Team JSON（带退避），绝不弹出浏览器窗口。' : '默认关闭：额度检测只尝试已有 RT 刷新，绝不启动 OAuth 凭据登录或弹出浏览器。'}</p></div><div className="segmented setting-segmented" role="group" aria-label="额度检测 401 自动重登模式">{[['off', '关闭'], ['protocol', '仅协议'], ['auto', '自动（含 Roxy）']].map(([mode, label]) => <button type="button" key={mode} className={quotaCheckReauthMode === mode ? 'selected' : ''} aria-pressed={quotaCheckReauthMode === mode} onClick={() => setQuotaCheckReauthMode(mode)}>{label}</button>)}</div></div>
       <div className="setting-row"><div><strong>加入后设置为所有者</strong><p>开启后，新补位账号会提升为所有者；关闭时保留普通成员权限。</p></div><Toggle checked={promoteJoinedAccounts} onChange={setPromoteJoinedAccounts} /></div>
       <div className="setting-row join-mode-row"><div><div className="setting-label-with-help"><strong>加入 Team 方式</strong><button className="icon-button small join-mode-help" type="button" title="查看申请与邀请模式说明" aria-label="查看加入 Team 方式说明" onClick={() => setShowJoinHelp(true)}><CircleHelp size={15} /></button></div><p>{joinMode === 'invite' ? '由母号邀请，Free 账号接受邀请；不限制邮箱域名。' : '由 Free 账号申请，母号同意；仅使用与母号邮箱域名相同的账号。'}</p></div><div className="segmented setting-segmented join-mode-control" role="group" aria-label="加入 Team 方式">{[['request', '申请模式'], ['invite', '邀请模式']].map(([mode, label]) => <button type="button" key={mode} className={joinMode === mode ? 'selected' : ''} aria-pressed={joinMode === mode} onClick={() => setJoinMode(mode)}>{label}</button>)}</div></div>
       <div className="setting-row kick-window-row"><div><strong>自动踢出条件</strong><p>{kickWindow === 'time' ? `仅按加入时间踢出，额度仍会检测并更新；加入 ${kickAfterHours} 小时后轮转。` : '5h 和 7d 只能选择一个作为自动踢出条件；不固定主号的 Team 始终按 7d 轮转。'}</p></div><div className="kick-window-controls"><div className="segmented setting-segmented">{[['5h', '5h 耗尽'], ['7d', '7d 满额'], ['time', '按时间']].map(([id, label]) => <button key={id} className={kickWindow === id ? 'selected' : ''} onClick={() => setKickWindow(id)}>{label}</button>)}</div>{kickWindow === 'time' && <label className="number-input kick-hours-input"><input type="number" min="1" max="720" value={kickAfterHours} onChange={(event) => setKickAfterHours(Math.min(720, Math.max(1, Number(event.target.value) || 1)))} /><span>小时</span></label>}</div></div>
