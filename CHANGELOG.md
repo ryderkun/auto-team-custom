@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 - 2026-12-11
+
+- Added per-Team `autoPromoteJoinedMembers` toggle and one-click batch owner promotion (`POST /api/mothers/:id/promote-members`) in Team detail modal so joined child accounts can be promoted to `account-owner` automatically (during auto-JSON, join, and refill) or manually.
+- Added per-Team `autoEvictOriginalMother` toggle and guarded manual eviction (`POST /api/mothers/:id/evict-original-mother`) to safely remove the original mother once Team seats are full (`remaining === 0`), **every** joined child is confirmed remote `account-owner` and holds a valid Team JSON, and the selected successor passes a live management API permission check.
+- Automatically hands over Team primary management credentials to the freshest valid successor owner, records `originalMotherEvictedAt` to prevent repeat evictions, and triggers a single follow-up refill to fill the freed seat when `autoRefill` is enabled.
+
 ## 0.2.3 - 2026-12-11
 
 - Added configurable `quotaCheckReauthMode` (`off` / `protocol` / `auto`, default `off`) in settings and MCP `update_settings` so Team quota checks can optionally recover 401 authorizations via OAuth re-login with retry backoff (without deadlocking the child auth queue or launching browsers in `protocol` mode).

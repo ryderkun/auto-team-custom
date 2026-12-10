@@ -2015,6 +2015,55 @@ function App({ onLogout }) {
     } catch (error) { notify(`母号保存失败：${error.message}`, 'error'); }
   }
 
+  async function promoteTeamMembers(motherId, childIds = null) {
+    if (!motherId) return null;
+    try {
+      const payload = await apiRequest(`/api/mothers/${encodeURIComponent(motherId)}/promote-members`, {
+        method: 'POST',
+        body: JSON.stringify(Array.isArray(childIds) && childIds.length ? { childIds } : {}),
+      });
+      if (payload.state) applyStatePayload(payload.state, setChildren, setMothers, setServerTeams);
+      else await refreshState(false);
+      reloadHistory();
+      const promotedCount = payload.promoted?.length || 0;
+      const failedCount = payload.failed?.length || 0;
+      const evictionNote = payload.eviction?.ok ? `；原母号 ${payload.eviction.evictedEmail} 已自动移出并交接给 ${payload.eviction.successorEmail}` : '';
+      const refillNote = payload.postEvictionRefill?.joined?.length ? `，并已自动补位 ${payload.postEvictionRefill.joined.length} 个小号` : '';
+      if (!promotedCount && !failedCount && !payload.eviction?.ok) {
+        notify('当前已入团小号均已是所有者', 'info');
+      } else {
+        notify(`设为所有者完成：成功 ${promotedCount} 个${failedCount ? `，失败 ${failedCount} 个` : ''}${evictionNote}${refillNote}`, failedCount ? 'error' : 'success');
+      }
+      return payload;
+    } catch (error) {
+      notify(`设为所有者失败：${error.message}`, 'error');
+      return null;
+    }
+  }
+
+  async function evictOriginalMother(motherId) {
+    if (!motherId) return null;
+    const mother = mothers.find((item) => item.id === motherId);
+    const label = mother?.originalMotherEmail || mother?.email || motherId;
+    if (!window.confirm(`确认检查并移出原母号“${label}”？\n\n系统会核验：\n1. Team 席位已拉满；\n2. 所有已入团小号均已是所有者（account-owner）且已获取有效 Team JSON；\n3. 接班小号通过管理接口实时权限校验。\n\n移出成功后会自动将主管理权交接给接班小号；若开启了自动补位，会继续补 1 个小号。`)) return null;
+    try {
+      const payload = await apiRequest(`/api/mothers/${encodeURIComponent(motherId)}/evict-original-mother`, {
+        method: 'POST',
+        body: JSON.stringify({ requireFullSeats: true }),
+      });
+      if (payload.state) applyStatePayload(payload.state, setChildren, setMothers, setServerTeams);
+      else await refreshState(false);
+      reloadHistory();
+      const refillNote = payload.postEvictionRefill?.joined?.length ? `；已自动补位 ${payload.postEvictionRefill.joined.length} 个小号` : '';
+      notify(`${payload.message || '原母号已移出并完成交接'}${refillNote}`);
+      return payload;
+    } catch (error) {
+      await refreshState(false).catch(() => {});
+      notify(`移出原母号未执行：${error.message}`, 'error');
+      return null;
+    }
+  }
+
   function closeImport() {
     setShowImport(false);
     setImportText('');
@@ -2057,7 +2106,7 @@ function App({ onLogout }) {
     {showIntegration === 'mailbox' && <IntegrationModal type="mailbox" config={integrations.mailbox} onClose={() => setShowIntegration(null)} onSave={(next) => saveIntegration('mailbox', next)} />}
     {showIntegration === 'roxy' && <Modal title="RoxyBrowser 配置" className="roxy-config-modal" onClose={() => setShowIntegration(null)}><RoxyIntegrationForm compact config={integrations.roxy || defaultRoxySettings} accounts={children} proxySettings={proxySettings} onSave={(next) => saveIntegration('roxy', next)} onCheck={(next) => apiRequest('/api/integrations/roxy/check', { method: 'POST', body: JSON.stringify({ roxy: next }) })} /></Modal>}
     {showProxy && <ProxyModal proxy={proxySettings} onClose={() => setShowProxy(false)} onSave={saveProxySettings} onAdd={addProxyEntries} onRemove={removeProxyEntry} onRemoveMany={removeProxyEntries} />}
-    {showTeamDetail && <TeamDetailModal team={teamRecords.find((item) => item.id === detailTeamId) || null} accounts={accountRecords} inviteTeamChildren={inviteTeamChildren} refreshInvitationCapacity={refreshInvitationCapacity} cancelTeamInvitation={cancelTeamInvitation} openTeamAccounts={openTeamAccounts} onClose={() => setShowTeamDetail(false)} runCheck={runCheck} refillSeats={refillSeats} setSelectedTeam={setSelectedTeam} openTeam={openMother} manageMother={openMotherManager} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} updateMemberKickTimers={updateMemberKickTimers} submitAccountCallback={submitAccountCallback} automationEnabled={autoRefill && (teamRecords.find((item) => item.id === detailTeamId)?.mother?.rotationEnabled !== false)} kickWindow={kickWindow} kickAfterHours={kickAfterHours} delayedKickEnabled={delayedKickEnabled} joinMode={effectiveJoinMode} />}
+    {showTeamDetail && <TeamDetailModal team={teamRecords.find((item) => item.id === detailTeamId) || null} accounts={accountRecords} inviteTeamChildren={inviteTeamChildren} refreshInvitationCapacity={refreshInvitationCapacity} cancelTeamInvitation={cancelTeamInvitation} openTeamAccounts={openTeamAccounts} onClose={() => setShowTeamDetail(false)} runCheck={runCheck} refillSeats={refillSeats} setSelectedTeam={setSelectedTeam} openTeam={openMother} manageMother={openMotherManager} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} promoteTeamMembers={promoteTeamMembers} evictOriginalMother={evictOriginalMother} updateMemberKickTimers={updateMemberKickTimers} submitAccountCallback={submitAccountCallback} automationEnabled={autoRefill && (teamRecords.find((item) => item.id === detailTeamId)?.mother?.rotationEnabled !== false)} kickWindow={kickWindow} kickAfterHours={kickAfterHours} delayedKickEnabled={delayedKickEnabled} joinMode={effectiveJoinMode} />}
     {managedMotherId && <MotherManagerModal mother={mothers.find((item) => item.id === managedMotherId)} action={managerAction} onClose={() => setManagedMotherId(null)} onSave={(fields) => manageMother(managedMotherId, 'save', fields)} onProbe={() => manageMother(managedMotherId, 'probe')} onRecover={(fields) => manageMother(managedMotherId, 'recover', fields)} onDelete={() => deleteMother(managedMotherId)} />}
     {showBillingPreview && <BillingPreviewModal data={billingPreviewData} loading={billingPreviewLoading} error={billingPreviewError} onRefresh={loadBillingPreviews} onClose={() => setShowBillingPreview(false)} />}
     {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
@@ -2238,10 +2287,12 @@ function TaskCenter({ tasks, open, onOpen, onClose }) {
   </>;
 }
 
-function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitationCapacity, cancelTeamInvitation, openTeamAccounts, onClose, runCheck, refillSeats, setSelectedTeam, openTeam, manageMother, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, updateMemberKickTimers, submitAccountCallback, automationEnabled, kickWindow, kickAfterHours, delayedKickEnabled, joinMode }) {
+function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitationCapacity, cancelTeamInvitation, openTeamAccounts, onClose, runCheck, refillSeats, setSelectedTeam, openTeam, manageMother, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, promoteTeamMembers, evictOriginalMother, updateMemberKickTimers, submitAccountCallback, automationEnabled, kickWindow, kickAfterHours, delayedKickEnabled, joinMode }) {
   const [selectedChildIds, setSelectedChildIds] = useState([]);
   const [showInvite, setShowInvite] = useState(false);
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [promoteBusy, setPromoteBusy] = useState(false);
+  const [evictBusy, setEvictBusy] = useState(false);
   const [showKickTimer, setShowKickTimer] = useState(false);
   const [timerHours, setTimerHours] = useState(String(Math.max(1, Number(kickAfterHours) || 12)));
   const [timerError, setTimerError] = useState('');
@@ -2288,6 +2339,10 @@ function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitation
   const someSelected = selectableIds.some((id) => selectedSet.has(id));
   const activeTimerIds = rowDetails.filter((item) => item.row.childId && item.timer.enabled).map((item) => item.row.childId);
   const selectedTimerIds = selectedChildIds.filter((id) => activeTimerIds.includes(id));
+  const promotableChildIds = rowDetails
+    .filter((item) => item.row.childId && !item.row.isOwner && item.account?.status !== 'banned' && item.account?.banStatus !== 'banned' && item.account?.status !== 'kicked')
+    .map((item) => item.row.childId);
+  const motherEvicted = Boolean(team.mother.originalMotherEvictedAt);
   const hours = Number(timerHours);
   const validHours = Number.isFinite(hours) && hours >= (1 / 60) && hours <= 720;
   const status = team.mother.status || 'unconfigured';
@@ -2329,11 +2384,25 @@ function TeamDetailModal({ team, accounts, inviteTeamChildren, refreshInvitation
     if (saved) setSelectedChildIds((current) => current.filter((id) => !ids.includes(id)));
   }
 
+  async function runPromote(ids = null) {
+    if (promoteBusy || !promoteTeamMembers) return;
+    setPromoteBusy(true);
+    try { await promoteTeamMembers(team.mother.id, ids); }
+    finally { setPromoteBusy(false); }
+  }
+
+  async function runEvictOriginalMother() {
+    if (evictBusy || !evictOriginalMother || motherEvicted) return;
+    setEvictBusy(true);
+    try { await evictOriginalMother(team.mother.id); }
+    finally { setEvictBusy(false); }
+  }
+
   return <Modal title={`Team 账号详情 · ${team.displayName}`} onClose={onClose} className="team-detail-modal">
-    <div className="team-detail-top"><div><span className="kicker">TEAM SPACE</span><strong className="team-detail-name">{team.displayName}</strong><small className="team-sub2api-target">同步到 {team.mother.sub2apiIntegrationName || '未配置 Sub2API'}</small></div><div className="team-detail-actions"><TeamRotationStatus mother={team.mother} /><TeamHealthStatus mother={team.mother} /><button className="button primary compact-button" disabled={!team.mother.accountId && !team.mother.team} onClick={() => setShowInvite(true)}><Mail size={14} />邀请子号</button><button className="button secondary compact-button" onClick={() => manageMother(team.mother)}><KeyRound size={14} />管理母号</button><button className="button ghost compact-button" onClick={() => { onClose(); openTeam(team.mother); }}><Settings2 size={14} />编辑 Team</button></div></div>
+    <div className="team-detail-top"><div><span className="kicker">TEAM SPACE</span><strong className="team-detail-name">{team.displayName}</strong><small className="team-sub2api-target">同步到 {team.mother.sub2apiIntegrationName || '未配置 Sub2API'}{motherEvicted ? ` · 原母号 ${team.mother.originalMotherEvictedEmail || team.mother.originalMotherEmail || ''} 已交接` : team.mother.autoEvictOriginalMother ? ' · 满员自动踢原母号已开启' : ''}</small></div><div className="team-detail-actions"><TeamRotationStatus mother={team.mother} /><TeamHealthStatus mother={team.mother} /><button className="button primary compact-button" disabled={!team.mother.accountId && !team.mother.team} onClick={() => setShowInvite(true)}><Mail size={14} />邀请子号</button><button className="button secondary compact-button" onClick={() => manageMother(team.mother)}><KeyRound size={14} />管理母号</button><button className="button ghost compact-button" onClick={() => { onClose(); openTeam(team.mother); }}><Settings2 size={14} />编辑 Team</button></div></div>
     <div className="team-detail-summary"><div><span>所有者</span><OwnerEmails owners={team.owners} /><small>{team.owners?.length ? `${team.owners.length} 个所有者` : '未同步所有者'}</small></div><div><span>席位</span><strong>{team.seats.used == null || team.seats.total == null ? '--' : `${team.seats.used} / ${team.seats.total}`}</strong><small>{seatOpenLabel(team.seats)}</small>{team.seats.held > 0 && <small className="seat-held-label">暂留 {team.seats.held} 个 · 暂不可用</small>}{team.seats.reserved > 0 && <small className="seat-policy-label">待核验占位 {team.seats.reserved}</small>}<SeatTypeList types={team.seats.types} /><small className="seat-policy-label">默认席位：{defaultSeatTypeLabel(team.mother.defaultSeatType)}</small></div><div><span>今日轮转</span><strong>{daily.count} / {daily.limit}</strong><small>{daily.remaining ? `还可轮转 ${daily.remaining} 个账号` : '今日已达上限'}</small></div><div><span>最后同步</span><strong>{displayTime(team.lastSync)}</strong><small>{team.rows.length} 个当前账号</small></div></div>
     <RotationProgress progress={team.mother.rotationProgress} />
-    <div className="team-detail-toolbar"><div><h3>当前账号</h3><span>额度、身份和凭据状态 · {joinModeHint(joinMode, team.mother.email || '')}</span></div><div className="toolbar-actions"><button className="button ghost compact-button" onClick={() => quickExportTeamSub2Api(team.mother.id)} title="直接下载此 Team 的 Sub2API JSON"><Download size={14} />直下 JSON</button><button className="button ghost compact-button" onClick={() => exportTeamSub2Api(team.mother.id)} title="前往账号导出页按需勾选"><FileText size={14} />选择导出</button><button className="button secondary compact-button" onClick={() => pushTeamSub2Api(team.mother.id)}><ExternalLink size={14} />推送 Sub2API</button><button className="button ghost compact-button" onClick={() => { setSelectedTeam(team.id); runCheck(team.mother.id); }}><RefreshCw size={14} />检测额度</button><button className="button secondary compact-button" disabled={!team.mother.accountId && !team.mother.team} title={!team.mother.accountId && !team.mother.team ? '请先配置 Team ID' : `先同步席位，再从 Free 账号池并发补满空席位；${joinModeHint(joinMode, team.mother.email || '')}`} onClick={() => { setSelectedTeam(team.id); refillSeats(team.mother.id); }}><Sparkles size={14} />补满席位</button></div></div>
+    <div className="team-detail-toolbar"><div><h3>当前账号</h3><span>额度、身份和凭据状态 · {joinModeHint(joinMode, team.mother.email || '')}</span></div><div className="toolbar-actions"><button className="button ghost compact-button" disabled={promoteBusy || !promotableChildIds.length} onClick={() => runPromote()} title="将当前 Team 内所有非所有者小号设为 account-owner"><ShieldCheck size={14} />{promoteBusy ? '提权中' : `一键设为所有者 (${promotableChildIds.length})`}</button><button className="button ghost compact-button" disabled={evictBusy || motherEvicted || (!team.mother.accountId && !team.mother.team)} onClick={runEvictOriginalMother} title={motherEvicted ? `原母号 ${team.mother.originalMotherEvictedEmail || ''} 已移出并完成管理权交接` : '要求席位拉满、全部已入团小号均为所有者且持有有效 Team JSON，并先验证接班小号管理权限后才移出原母号'}><UserMinus size={14} />{motherEvicted ? '原母号已交接' : evictBusy ? '核验移出中' : '移出原母号并交接'}</button><button className="button ghost compact-button" onClick={() => quickExportTeamSub2Api(team.mother.id)} title="直接下载此 Team 的 Sub2API JSON"><Download size={14} />直下 JSON</button><button className="button ghost compact-button" onClick={() => exportTeamSub2Api(team.mother.id)} title="前往账号导出页按需勾选"><FileText size={14} />选择导出</button><button className="button secondary compact-button" onClick={() => pushTeamSub2Api(team.mother.id)}><ExternalLink size={14} />推送 Sub2API</button><button className="button ghost compact-button" onClick={() => { setSelectedTeam(team.id); runCheck(team.mother.id); }}><RefreshCw size={14} />检测额度</button><button className="button secondary compact-button" disabled={!team.mother.accountId && !team.mother.team} title={!team.mother.accountId && !team.mother.team ? '请先配置 Team ID' : `先同步席位，再从 Free 账号池并发补满空席位；${joinModeHint(joinMode, team.mother.email || '')}`} onClick={() => { setSelectedTeam(team.id); refillSeats(team.mother.id); }}><Sparkles size={14} />补满席位</button></div></div>
     <div className="member-timer-toolbar"><span><Clock3 size={14} />已选 {selectedChildIds.length} 个{activeTimerIds.length ? ` · ${activeTimerIds.length} 个倒计时中` : ''}{!automationEnabled && activeTimerIds.length ? ' · 自动轮转已暂停' : ''}</span><div><button className="button ghost compact-button" disabled={!selectedTimerIds.length || timerSaving} onClick={() => cancelTimers()}><X size={14} />取消倒计时{selectedTimerIds.length ? ` (${selectedTimerIds.length})` : ''}</button><button className="button secondary compact-button" disabled={!selectedChildIds.length || timerSaving} title="为选中账号设置退出时间；执行时始终保留至少一个 Team 成员" onClick={() => openTimerFor()}><Clock3 size={14} />启动倒计时{selectedChildIds.length ? ` (${selectedChildIds.length})` : ''}</button></div></div>
     <div className="table-wrap team-detail-table-wrap"><table className="data-table team-detail-table"><thead><tr><th className="timer-select-cell"><input type="checkbox" aria-label="选择全部可设置倒计时的账号" checked={allSelected} disabled={!selectableIds.length} ref={(node) => { if (node) node.indeterminate = someSelected && !allSelected; }} onChange={(event) => setSelectedChildIds(event.target.checked ? selectableIds : [])} /></th><th>账号</th><th>身份</th><th>5h 剩余</th><th>7d 剩余</th><th>登录凭据</th><th>Sub2API</th><th>{kickWindow === 'time' ? '加入时间 / 全局轮转' : '加入时间'}</th><th>额度延迟</th><th>手动退出</th></tr></thead><tbody>{rowDetails.map((item) => {
       const { row, account, email, joinedAt, memberSeatType, timer } = item;
@@ -3631,8 +3700,8 @@ function IntegrationModal({ type, config = {}, onClose, onSave }) {
 function MotherModal({ mother, sub2apis = [], onClose, onSave }) {
   const defaultSub2apiId = sub2apis[0]?.id || 'sub2api_default';
   const [form, setForm] = useState(() => mother
-    ? { ...mother, password: '', totp: '', token: '', teamName: mother.teamName || mother.displayName || '', rotationEnabled: mother.rotationEnabled !== false, defaultSeatType: mother.defaultSeatType === 'prolite' ? 'prolite' : 'default', primaryOwnerEmail: mother.primaryOwnerEmail || mother.email || '', sub2apiIntegrationId: mother.sub2apiIntegrationId || defaultSub2apiId }
-    : { id: `mother_${Date.now()}`, email: '', name: '', password: '', totp: '', team: '', teamName: '', accountId: '', rotationEnabled: true, syncOwnerToSub2api: true, rotationMode: 'fixed', defaultSeatType: 'default', dailyRotationLimit: 3, primaryOwnerEmail: '', sub2apiIntegrationId: defaultSub2apiId, seats: 0, used: 0, status: 'unconfigured', lastCheck: null, token: '' });
+    ? { ...mother, password: '', totp: '', token: '', teamName: mother.teamName || mother.displayName || '', rotationEnabled: mother.rotationEnabled !== false, autoPromoteJoinedMembers: mother.autoPromoteJoinedMembers === true, autoEvictOriginalMother: mother.autoEvictOriginalMother === true, defaultSeatType: mother.defaultSeatType === 'prolite' ? 'prolite' : 'default', primaryOwnerEmail: mother.primaryOwnerEmail || mother.email || '', sub2apiIntegrationId: mother.sub2apiIntegrationId || defaultSub2apiId }
+    : { id: `mother_${Date.now()}`, email: '', name: '', password: '', totp: '', team: '', teamName: '', accountId: '', rotationEnabled: true, autoPromoteJoinedMembers: false, autoEvictOriginalMother: false, syncOwnerToSub2api: true, rotationMode: 'fixed', defaultSeatType: 'default', dailyRotationLimit: 3, primaryOwnerEmail: '', sub2apiIntegrationId: defaultSub2apiId, seats: 0, used: 0, status: 'unconfigured', lastCheck: null, token: '' });
   const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
   const ownerOptions = [...[{ email: form.email, name: form.name, userId: form.chatgptUserId }], ...(mother?.ownerAccounts || [])]
     .filter((owner) => owner?.email)
@@ -3648,6 +3717,8 @@ function MotherModal({ mother, sub2apis = [], onClose, onSave }) {
     <label className="wide"><span>Team ID（accountId / team）</span><input value={form.accountId || form.team || ''} onChange={(event) => { update('accountId', event.target.value); update('team', event.target.value); }} placeholder="chatgpt_account_id" /></label>
     <label className="wide"><span>目标 Sub2API</span><select className="select-control" value={form.sub2apiIntegrationId || defaultSub2apiId} onChange={(event) => update('sub2apiIntegrationId', event.target.value)}>{selectedSub2ApiMissing && <option value={form.sub2apiIntegrationId}>原连接已删除，请重新选择</option>}{sub2apis.length ? sub2apis.map((item, index) => <option value={item.id} key={item.id}>{item.name || `Sub2API ${index + 1}`}{item.enabled ? '' : '（未启用）'}</option>) : <option value={defaultSub2apiId}>默认 Sub2API（未配置）</option>}</select><small className="field-hint">首次加入和 401 修复都会同步到此连接；未选择时使用第一项。</small></label>
     <div className="team-rotation-setting"><div><span>参与自动轮转</span><small>关闭后不自动检测、踢出或补位；Team 数据与手动操作仍保留。</small></div><Toggle checked={form.rotationEnabled !== false} onChange={(value) => update('rotationEnabled', value)} /></div>
+    <div className="team-rotation-setting"><div><span>入团小号自动设为所有者</span><small>手动邀请并获取 Team JSON 或自动补位入团后，自动将小号设为 account-owner，防止原母号异常导致失控。</small></div><Toggle checked={form.autoPromoteJoinedMembers === true} onChange={(value) => update('autoPromoteJoinedMembers', value)} /></div>
+    <div className="team-rotation-setting"><div><span>拉满后自动移出原母号并交接</span><small>{mother?.originalMotherEvictedAt ? `原母号 ${mother.originalMotherEvictedEmail || mother.originalMotherEmail || ''} 已于 ${displayTime(mother.originalMotherEvictedAt)} 移出交接，不会重复触发。` : '席位拉满且所有已入团小号全部设为所有者并持有有效 Team JSON 后，先验证接班小号管理权限，再用其移出原母号并交接主管理权；若已开启自动补位会继续补 1 个小号。'}</small></div><Toggle checked={form.autoEvictOriginalMother === true} onChange={(value) => { update('autoEvictOriginalMother', value); if (value) update('autoPromoteJoinedMembers', true); }} /></div>
     <label className="wide"><span>Team 默认席位</span><div className="segmented modal-segmented seat-policy-control">{[['default', '普通席位'], ['prolite', '高级席位']].map(([id, label]) => <button type="button" key={id} className={(form.defaultSeatType || 'default') === id ? 'selected' : ''} onClick={() => update('defaultSeatType', id)}>{label}</button>)}</div><small className="field-hint">保存后会直接同步 Team 默认席位，账号加入时无需再切换；自动补位仍按实时分类余量分配普通和高级席位。</small></label>
     <label><span>轮转方式</span><div className="segmented modal-segmented">{[['fixed', '固定主号'], ['rotating', '不固定主号']].map(([id, label]) => <button type="button" key={id} className={(form.rotationMode || 'fixed') === id ? 'selected' : ''} onClick={() => { update('rotationMode', id); if (id === 'fixed' && !form.primaryOwnerEmail) update('primaryOwnerEmail', form.email || ''); }}>{label}</button>)}</div></label>
     <label className="wide"><span>固定主号（不会被踢）</span><select className="select-control" disabled={(form.rotationMode || 'fixed') === 'rotating' || !ownerOptions.length} value={form.primaryOwnerEmail || form.email || ''} onChange={(event) => update('primaryOwnerEmail', event.target.value)}>{ownerOptions.length ? ownerOptions.map((owner) => <option value={owner.email} key={owner.email}>{owner.name ? `${owner.name} · ${owner.email}` : owner.email}</option>) : <option value="">先填写所有者邮箱</option>}</select><small className="field-hint">{form.rotationMode === 'rotating' ? '不固定主号模式下，所有者都可以轮转' : '固定模式下仅此账号不会被自动移出'}</small></label>

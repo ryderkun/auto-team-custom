@@ -28,6 +28,7 @@ import { createConcurrencyQueue } from './concurrency-queue.mjs';
 import { MotherVaultError, createMotherVaultRecord, exportMotherVaultRecords, fullMotherVaultRecord, importMotherVaultRecords, publicMotherVaultRecord, selectMotherVaultRecords, updateMotherVaultRecord } from './mother-vault.mjs';
 import { MailboxVaultError, createMailboxVaultRecord, exportMailboxVaultRecords, fullMailboxVaultRecord, importMailboxVaultRecords, markMailboxVaultRecordsExported, publicMailboxVaultRecord, selectMailboxVaultRecords, updateMailboxVaultRecord } from './mailbox-vault.mjs';
 import { defaultAutoRefillFromEnv, normalizeQuotaCheckReauthMode, quotaCheckReauthOptions } from './quota-reauth-policy.mjs';
+import { evaluateOriginalMotherEviction, isOwnerRoleValue, normalizeTeamFlag, originalMotherIdentity } from './mother-eviction-policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = path.resolve(process.env.TEAM_ROTATION_DATA_DIR || path.join(root, 'data'));
@@ -285,6 +286,12 @@ state.mothers = (Array.isArray(state.mothers) ? state.mothers : []).map((mother)
     teamName: mother.teamName || mother.displayName || '',
     rotationMode: mother.rotationMode === 'rotating' ? 'rotating' : 'fixed',
     rotationEnabled: normalizeTeamRotationEnabled(mother.rotationEnabled),
+    autoPromoteJoinedMembers: normalizeTeamFlag(mother.autoPromoteJoinedMembers, false),
+    autoEvictOriginalMother: normalizeTeamFlag(mother.autoEvictOriginalMother, false),
+    originalMotherEmail: String(mother.originalMotherEmail || mother.email || '').trim(),
+    originalMotherUserId: String(mother.originalMotherUserId || mother.chatgptUserId || '').trim(),
+    originalMotherEvictedAt: mother.originalMotherEvictedAt || null,
+    originalMotherEvictedEmail: mother.originalMotherEvictedEmail || null,
     defaultSeatType: normalizeDefaultSeatType(mother.defaultSeatType, inviteSeatType),
     dailyRotationLimit: normalizeDailyRotationLimit(mother.dailyRotationLimit),
     primaryOwnerEmail: mother.primaryOwnerEmail || mother.email || '',
@@ -1243,6 +1250,11 @@ function publicMother(mother) {
   return {
     ...safe,
     rotationEnabled: normalizeTeamRotationEnabled(mother.rotationEnabled),
+    autoPromoteJoinedMembers: normalizeTeamFlag(mother.autoPromoteJoinedMembers, false),
+    autoEvictOriginalMother: normalizeTeamFlag(mother.autoEvictOriginalMother, false),
+    originalMotherEmail: String(mother.originalMotherEmail || mother.email || '').trim(),
+    originalMotherEvictedAt: mother.originalMotherEvictedAt || null,
+    originalMotherEvictedEmail: mother.originalMotherEvictedEmail || null,
     defaultSeatType: normalizeDefaultSeatType(mother.defaultSeatType, inviteSeatType),
     seatClaimsCount: seatReservations.default + seatReservations.prolite,
     seatsInUse: seatAvailability?.inUse ?? null,
@@ -1418,6 +1430,11 @@ function publicTeam(mother) {
     displayName,
     rotationMode: mother.rotationMode === 'rotating' ? 'rotating' : 'fixed',
     rotationEnabled: normalizeTeamRotationEnabled(mother.rotationEnabled),
+    autoPromoteJoinedMembers: normalizeTeamFlag(mother.autoPromoteJoinedMembers, false),
+    autoEvictOriginalMother: normalizeTeamFlag(mother.autoEvictOriginalMother, false),
+    originalMotherEmail: String(mother.originalMotherEmail || mother.email || '').trim(),
+    originalMotherEvictedAt: mother.originalMotherEvictedAt || null,
+    originalMotherEvictedEmail: mother.originalMotherEvictedEmail || null,
     defaultSeatType: normalizeDefaultSeatType(mother.defaultSeatType, mother.inviteSeatType),
     dailyRotationLimit: normalizeDailyRotationLimit(mother.dailyRotationLimit),
     dailyRotationUsage: dailyRotationBudget(mother),
@@ -2946,10 +2963,11 @@ async function syncMotherWorkspace(mother, { query = '', force = false, allowCre
         membership.role = member.role || membership.role || null;
         membership.seatType = member.seatType || membership.seatType || null;
         if (membership.joinStatus === 'seat_type_mismatch') {
-          const pendingStatus = state.settings.promoteJoinedAccounts !== false ? 'approved_pending_owner' : 'member_confirmed_token_pending';
+          const shouldPromote = state.settings.promoteJoinedAccounts !== false || mother.autoPromoteJoinedMembers === true || mother.autoEvictOriginalMother === true;
+          const pendingStatus = shouldPromote ? 'approved_pending_owner' : 'member_confirmed_token_pending';
           membership.joinStatus = pendingStatus;
           child.joinStatus = pendingStatus;
-          membership.ownerRoleStatus = state.settings.promoteJoinedAccounts !== false ? 'pending' : 'skipped';
+          membership.ownerRoleStatus = shouldPromote ? 'pending' : 'skipped';
           delete membership.requestedSeatType;
         }
         // `team` remains a current-space convenience field; history holds all active memberships.
@@ -3144,6 +3162,249 @@ async function promoteJoinedMemberToOwner(mother, child, workspaceId) {
   membership.role = 'account-owner';
   membership.memberId = ownerMember.id;
   return { ok: true, status: updated.status, message: 'owner_role_confirmed', member: ownerMember, payload: updated.payload };
+}
+
+async function evictOriginalMotherWithHandover(mother, { manual = false, requireFullSeats = !manual } = {}) {
+  if (!mother?.id || !mother.accountId) {
+    return { ok: false, skipped: !manual, status: 400, code: 'workspace_id_required', message: '请先配置目标 Team ID' };
+  }
+  const workspaceId = String(mother.accountId).trim();
+  if (mother.originalMotherEvictedAt) {
+    return { ok: false, skipped: !manual, status: manual ? 409 : 200, code: 'original_mother_already_evicted', message: '原母号已移出并完成管理权交接' };
+  }
+  if (!manual && normalizeTeamFlag(mother.autoEvictOriginalMother, false) !== true) {
+    return { ok: false, skipped: true, status: 200, code: 'auto_evict_disabled', message: '未开启拉满自动移出原母号' };
+  }
+  if (!teamManagerContext(mother)) await recoverTeamManagerToken(mother, { allowCredentialLogin: false });
+  const membersResult = await queryAllWorkspaceMembers(mother);
+  if (!membersResult.ok) {
+    return { ok: false, skipped: !manual, status: membersResult.status || 502, code: 'workspace_members_refresh_failed', message: '无法核验 Team 成员列表，暂未移出原母号' };
+  }
+  mother.members = membersResult.items;
+  reconcileSeatClaimsWithMembers(mother, membersResult.items);
+  const subscriptionResult = await refreshMotherSubscription(mother, { allowCredentialLogin: false });
+  if (requireFullSeats && !subscriptionResult.ok) {
+    return { ok: false, skipped: !manual, status: subscriptionResult.status || 502, code: 'seat_capacity_unavailable', message: '无法核验 Team 席位容量，暂未移出原母号' };
+  }
+  const seatAvailability = totalSeatAvailability(seatAdmissionSnapshot(mother), seatClaimReservations(mother));
+  const evaluation = evaluateOriginalMotherEviction({
+    mother,
+    members: membersResult.items,
+    children: state.children,
+    seatAvailability,
+    hasValidTeamJson: (child) => Boolean(completeTeamJsonFor(child, mother)),
+    tokenExpiresAt: (child) => Date.parse(completeTeamJsonFor(child, mother)?.expiresAt || '') || 0,
+    manual,
+    requireFullSeats,
+  });
+  if (!evaluation.eligible) {
+    return { ok: false, skipped: !manual, status: manual ? 409 : 200, ...evaluation };
+  }
+
+  const { originalMotherMember, successorChild, verifiedChildrenCount } = evaluation;
+  const originalEmail = String(originalMotherMember.email || originalMotherIdentity(mother).email || mother.email || '').trim();
+  let successorToken = completeTeamJsonFor(successorChild, mother);
+  if (!successorToken?.accessToken) {
+    return { ok: false, skipped: !manual, status: 409, code: 'successor_token_missing', message: `接班所有者 ${successorChild.email} 缺少有效 Team JSON，已中止移出原母号` };
+  }
+
+  const accountId = encodeURIComponent(workspaceId);
+  const verifySuccessor = (tokenObj) => fetchChatGptJson(tokenObj.accessToken, `/backend-api/accounts/${accountId}/users?offset=0&limit=1`, {
+    accountId: workspaceId,
+    targetPath: `/backend-api/accounts/${workspaceId}/users`,
+    targetRoute: '/backend-api/accounts/{account_id}/users',
+    headers: { ...(successorChild.deviceId ? { 'oai-device-id': successorChild.deviceId } : {}), ...(successorChild.cookie ? { cookie: successorChild.cookie } : {}) },
+  });
+
+  // Always verify that the successor owner token can actually administer this
+  // workspace before removing the original mother.
+  let permissionProbe = await verifySuccessor(successorToken);
+  if (!permissionProbe.ok && [401, 403].includes(Number(permissionProbe.status)) && successorToken.refreshToken) {
+    const refreshed = await refreshOpenAiAccessToken(successorToken.refreshToken, successorToken.clientId || successorChild.clientId || '', OPENAI_REQUEST_TIMEOUT_MS, proxyFetch);
+    const claims = refreshed.claims || accessTokenClaims(refreshed.accessToken);
+    if (refreshed.ok && claims.accountId === workspaceId && childTokenIdentityMatches(successorChild, refreshed.accessToken)) {
+      successorToken = saveWorkspaceToken(successorChild, workspaceId, refreshed.accessToken, claims, {
+        refreshToken: refreshed.refreshToken || successorToken.refreshToken,
+        idToken: refreshed.idToken || successorToken.idToken || '',
+        clientId: successorToken.clientId || successorChild.clientId || '',
+        source: 'team_refresh_token',
+      });
+      upsertTeamOwnerFromChild(mother, successorChild, workspaceId, successorToken);
+      permissionProbe = await verifySuccessor(successorToken);
+    }
+  }
+  if (!permissionProbe.ok) {
+    const message = `接班所有者 ${successorChild.email} 未通过管理接口权限校验（HTTP ${permissionProbe.status || 0}），已中止移出原母号`;
+    addHistory('移出原母号中止', `${mother.team}：${message}`, 'partial');
+    await persist();
+    return { ok: false, skipped: false, status: 409, code: 'successor_management_verification_failed', upstreamStatus: Number(permissionProbe.status) || 0, message };
+  }
+
+  const memberId = encodeURIComponent(originalMotherMember.id);
+  const remoteDelete = await fetchChatGptJson(successorToken.accessToken, `/backend-api/accounts/${accountId}/users/${memberId}`, {
+    method: 'DELETE',
+    accountId: workspaceId,
+    targetPath: `/backend-api/accounts/${workspaceId}/users/${originalMotherMember.id}`,
+    targetRoute: '/backend-api/accounts/{account_id}/users/{user_id}',
+    headers: { ...(successorChild.deviceId ? { 'oai-device-id': successorChild.deviceId } : {}), ...(successorChild.cookie ? { cookie: successorChild.cookie } : {}) },
+  });
+  if (!remoteDelete.ok || remoteDelete.payload?.success === false) {
+    const message = `移出原母号 ${originalEmail} 失败（HTTP ${remoteDelete.status || 0}），已保留原母号管理配置`;
+    addHistory('移出原母号失败', `${mother.team}：${message}`, 'partial');
+    await persist();
+    return { ok: false, skipped: false, status: remoteDelete.status || 502, code: 'original_mother_eviction_failed', upstreamStatus: Number(remoteDelete.status) || 0, message };
+  }
+
+  const evictedAt = now();
+  const originalEmailKey = workspaceIdKey(originalEmail);
+  mother.originalMotherEmail = originalEmail;
+  mother.originalMotherUserId = String(originalMotherMember.id || originalMotherIdentity(mother).userId || '').trim();
+  mother.originalMotherEvictedAt = evictedAt;
+  mother.originalMotherEvictedEmail = originalEmail;
+
+  mother.members = (mother.members || []).filter((item) => (
+    String(item?.id || '') !== String(originalMotherMember.id)
+    && workspaceIdKey(item?.email || item?.verifiedEmail) !== originalEmailKey
+  ));
+  mother.ownerAccounts = (Array.isArray(mother.ownerAccounts) ? mother.ownerAccounts : []).filter((owner) => (
+    workspaceIdKey(owner?.email) !== originalEmailKey
+  ));
+
+  mother.email = successorChild.email;
+  mother.name = successorChild.name || successorChild.email;
+  mother.primaryOwnerEmail = successorChild.email;
+  mother.accessToken = successorToken.accessToken;
+  mother.refreshToken = successorToken.refreshToken || '';
+  mother.idToken = successorToken.idToken || '';
+  mother.clientId = successorToken.clientId || successorChild.clientId || '';
+  mother.chatgptUserId = successorToken.userId || successorChild.chatgptUserId || '';
+  mother.expiresAt = successorToken.expiresAt || null;
+  mother.token = preview(successorToken.accessToken);
+  mother.password = successorChild.password || '';
+  mother.totp = successorChild.totp || successorChild.secret || '';
+  mother.mailboxUrl = successorChild.mailboxUrl || '';
+  upsertTeamOwnerFromChild(mother, successorChild, workspaceId, successorToken);
+
+  mother.used = mother.members.filter(memberIsActive).length;
+  if (mother.seatSnapshot && typeof mother.seatSnapshot === 'object') {
+    const remainingUsed = mother.used;
+    const entitled = Number(mother.seatSnapshot.seatsEntitled);
+    mother.seatSnapshot = {
+      ...mother.seatSnapshot,
+      seatsInUse: remainingUsed,
+      ...(Number.isFinite(entitled) ? { seatsOpen: Math.max(0, entitled - remainingUsed) } : {}),
+    };
+  }
+
+  addHistory('移出原母号并交接', `${mother.team} 原母号 ${originalEmail} 已移出（${verifiedChildrenCount} 个小号全部确认所有者及 JSON），管理权已交接给 ${successorChild.email}`);
+  await persist();
+  return {
+    ok: true,
+    skipped: false,
+    status: 200,
+    code: 'original_mother_evicted',
+    evictedEmail: originalEmail,
+    successorEmail: successorChild.email,
+    successorChildId: successorChild.id,
+    verifiedChildrenCount,
+    evictedAt,
+    message: `原母号 ${originalEmail} 已移出，管理权已交接给 ${successorChild.email}`,
+  };
+}
+
+async function promoteTeamMembersToOwner(motherId, body = {}) {
+  const mother = findMother(motherId);
+  if (!mother) return { status: 404, payload: { ok: false, code: 'mother_not_found', message: '目标 Team 不存在' } };
+  if (!configuredTeamId(mother)) return { status: 400, payload: { ok: false, code: 'workspace_id_required', message: '请先配置目标 Team ID' } };
+  const workspaceId = configuredTeamId(mother);
+  if (!teamManagerContext(mother)) await recoverTeamManagerToken(mother, { allowCredentialLogin: false });
+  const listed = await queryAllWorkspaceMembers(mother);
+  if (!listed.ok) {
+    return { status: listed.status || 502, payload: { ok: false, code: 'workspace_members_refresh_failed', message: '无法刷新 Team 成员列表，请检查母号授权' } };
+  }
+  mother.members = listed.items;
+  reconcileSeatClaimsWithMembers(mother, listed.items);
+
+  const requestedIds = Array.isArray(body?.childIds) && body.childIds.length
+    ? new Set(body.childIds.map((id) => String(id || '').trim()).filter(Boolean))
+    : null;
+  const activeMembersByEmail = new Map(
+    (listed.items || []).filter(memberIsActive)
+      .map((member) => [workspaceIdKey(member.email || member.verifiedEmail), member])
+      .filter(([email]) => Boolean(email)),
+  );
+  const targets = state.children.filter((child) => {
+    if (childIsBanned(child)) return false;
+    if (requestedIds && !requestedIds.has(String(child.id))) return false;
+    const emailKey = workspaceIdKey(child.email);
+    if (!emailKey || !activeMembersByEmail.has(emailKey)) return false;
+    const member = activeMembersByEmail.get(emailKey);
+    if (requestedIds) return true;
+    return !isOwnerRoleValue(member.role);
+  });
+
+  const promoted = [];
+  const skipped = [];
+  const failed = [];
+
+  for (const child of targets) {
+    const emailKey = workspaceIdKey(child.email);
+    const member = activeMembersByEmail.get(emailKey);
+    const membership = membershipFor(child, mother.team, true);
+    if (isOwnerRoleValue(member?.role)) {
+      membership.role = 'account-owner';
+      membership.ownerRoleStatus = 'applied';
+      const existingToken = completeTeamJsonFor(child, mother);
+      if (existingToken) upsertTeamOwnerFromChild(mother, child, workspaceId, existingToken);
+      skipped.push({ id: child.id, email: child.email, reason: 'already_owner' });
+      continue;
+    }
+    const result = await promoteJoinedMemberToOwner(mother, child, workspaceId);
+    if (result.ok) {
+      child.joinStatus = 'owner_confirmed';
+      child.ownerRoleStatus = 'applied';
+      child.ownerRoleUpdatedAt = now();
+      child.ownerRoleError = null;
+      membership.joinStatus = 'owner_confirmed';
+      membership.ownerRoleStatus = 'applied';
+      membership.role = 'account-owner';
+      const existingToken = completeTeamJsonFor(child, mother);
+      if (existingToken) upsertTeamOwnerFromChild(mother, child, workspaceId, existingToken);
+      promoted.push({ id: child.id, email: child.email });
+    } else {
+      child.ownerRoleStatus = 'failed';
+      child.ownerRoleError = { status: result.status || 502, message: result.message || 'owner_role_failed', at: now() };
+      membership.ownerRoleStatus = 'failed';
+      failed.push({ id: child.id, email: child.email, status: result.status || 502, message: result.message || 'owner_role_failed' });
+    }
+  }
+
+  if (promoted.length || failed.length) {
+    addHistory('设为 Team 所有者', `${mother.team} 成功将 ${promoted.length} 个小号设为所有者${skipped.length ? `，已是所有者 ${skipped.length} 个` : ''}${failed.length ? `，失败 ${failed.length} 个` : ''}`, failed.length ? 'partial' : 'success');
+    await persist();
+  }
+
+  let eviction = null;
+  let postEvictionRefill = null;
+  if (mother.autoEvictOriginalMother === true && !mother.originalMotherEvictedAt && failed.length === 0) {
+    eviction = await evictOriginalMotherWithHandover(mother, { manual: false, requireFullSeats: true });
+    if (eviction.ok && state.settings.autoRefill === true && normalizeTeamRotationEnabled(mother.rotationEnabled)) {
+      postEvictionRefill = await refillTeam(mother.id, { quotaChecked: true, skipMotherEviction: true });
+    }
+  }
+
+  return {
+    status: failed.length ? 207 : 200,
+    payload: {
+      ok: failed.length === 0,
+      promoted,
+      skipped,
+      failed,
+      eviction,
+      postEvictionRefill,
+      state: publicState({ includeHistory: false }),
+    },
+  };
 }
 
 function accessTokenFromSessionPayload(payload) {
@@ -5213,12 +5474,13 @@ async function refillTeam(motherId, options = {}) {
   if (!mother) return { ok: false, status: 404, message: 'mother_not_found' };
   beginRotationProgress(mother);
   const reservedCandidates = new Set();
+  let result;
   try {
     if (state.settings.delayedKickEnabled && ['5h', '7d'].includes(selectedKickWindow(mother))
       && !options.manualTimersOnly && !options.quotaChecked) {
       await checkTeam(motherId);
     }
-    return await refillTeamInternal(motherId, mother, { ...options, reservedCandidates });
+    result = await refillTeamInternal(motherId, mother, { ...options, reservedCandidates });
   } catch (error) {
     finishRotationProgress(mother, 'failed', error?.message || '自动轮换失败');
     await persist();
@@ -5228,6 +5490,21 @@ async function refillTeam(motherId, options = {}) {
       if (refillCandidateReservations.get(id) === mother.id) refillCandidateReservations.delete(id);
     }
   }
+  if (result && result.workspaceSyncFailed !== true && options.skipMotherEviction !== true && mother.autoEvictOriginalMother === true && !mother.originalMotherEvictedAt) {
+    const motherEviction = await evictOriginalMotherWithHandover(mother, { manual: false, requireFullSeats: true });
+    result.motherEviction = motherEviction;
+    if (motherEviction.ok && !options.manualTimersOnly && (state.settings.autoRefill === true || options.allowPostEvictionRefill === true)) {
+      result.postEvictionRefill = await refillTeam(mother.id, { ...options, quotaChecked: true, skipMotherEviction: true });
+    }
+    const latestSeats = totalSeatAvailability(seatAdmissionSnapshot(mother), seatClaimReservations(mother));
+    if (latestSeats) {
+      result.seatsInUse = latestSeats.inUse;
+      result.seatsHeld = latestSeats.held;
+      result.seatsOpen = latestSeats.remaining;
+    }
+    result.seatSnapshot = mother.seatSnapshot || result.seatSnapshot || null;
+  }
+  return result;
 }
 
 const refillCandidateReservations = new Map();
@@ -5259,6 +5536,7 @@ async function refillTeamInternal(motherId, mother, { manualTimersOnly = false, 
     await persist();
     return {
       ok: false,
+      workspaceSyncFailed: true,
       status: 207,
       motherId,
       kicked: [],
@@ -5274,16 +5552,23 @@ async function refillTeamInternal(motherId, mother, { manualTimersOnly = false, 
   const workspaceTokenRetryFailures = [];
   const recoveredTeamJson = [];
   const attemptedTeamJsonIds = new Set();
-  const currentMemberEmails = new Set((workspace.members || []).filter(memberIsActive).map((member) => String(member.email || '').trim().toLowerCase()));
-  const promoteJoinedAccounts = state.settings?.promoteJoinedAccounts !== false;
+  const currentMembersByEmail = new Map((workspace.members || []).filter(memberIsActive).map((member) => [String(member.email || '').trim().toLowerCase(), member]));
+  const currentMemberEmails = new Set(currentMembersByEmail.keys());
+  const promoteJoinedAccounts = state.settings?.promoteJoinedAccounts !== false || mother.autoPromoteJoinedMembers === true || mother.autoEvictOriginalMother === true;
+  const forcePromoteAllJoined = mother.autoPromoteJoinedMembers === true || mother.autoEvictOriginalMother === true;
   const pendingOwnerRoles = promoteJoinedAccounts ? state.children.filter((child) => {
     if (childIsBanned(child)) return false;
-    if (!currentMemberEmails.has(String(child.email || '').trim().toLowerCase())) return false;
+    const emailKey = String(child.email || '').trim().toLowerCase();
+    if (!currentMemberEmails.has(emailKey)) return false;
     if (!isChildMemberOfTeam(child, mother.team)) return false;
     const membership = membershipFor(child, mother.team);
     const ownerRoleStatus = membership?.ownerRoleStatus || child.ownerRoleStatus;
     const joinStatus = membership?.joinStatus || child.joinStatus;
-    return ownerRoleStatus === 'failed' || joinStatus === 'owner_role_failed' || joinStatus === 'approved_pending_owner';
+    const remoteMember = currentMembersByEmail.get(emailKey);
+    return ownerRoleStatus === 'failed'
+      || joinStatus === 'owner_role_failed'
+      || joinStatus === 'approved_pending_owner'
+      || (forcePromoteAllJoined && remoteMember && !isOwnerRoleValue(remoteMember.role));
   }) : [];
   for (const child of pendingOwnerRoles) {
     const membership = membershipFor(child, mother.team, true);
@@ -5677,7 +5962,7 @@ async function refillTeamInternal(motherId, mother, { manualTimersOnly = false, 
   finishRotationProgress(mother, ok ? 'completed' : 'partial', rotationLimitSkipped.length ? `已达到今日轮转上限 ${rotationBudgetAfter.count}/${rotationBudgetAfter.limit}` : ok ? '轮换链路执行完成' : '轮换完成，但存在未成功步骤', { kicked: kicked.length, joined: joined.length, accepted: acceptedSeats, teamJsonReady: pushAccounts.length, quotaSucceeded, quotaFailed: quotaFailureCount, quotaCheckOk: quotaCheck?.ok ?? null, pendingSync: pendingSync.length, pushed: joinedSub2apiPush.pushed || 0, skipped: (joinedSub2apiPush.skipped || 0) + rotationLimitSkipped.length, failed: kickFailures.length + joinFailures.length + (joinedSub2apiPush.failed || 0) + quotaFailureCount });
   await persist();
   const remainingSeats = totalSeatAvailability(seatAdmissionSnapshot(mother), seatClaimReservations(mother));
-  return { ok, status: ok ? 200 : 207, kicked: kicked.map((child) => publicChild(child)), joined: joined.map((child) => publicChild(child)), acceptedSeats, teamJsonReady: pushAccounts.length, pendingSync: pendingSync.map((child) => publicChild(child)), kickFailures, joinFailures, quotaCheck, rotationLimitSkipped, kickWindow, kickAfterHours: kickWindow === 'time' ? kickAfterHours : null, dailyRotationUsage: rotationBudgetAfter, sub2apiPush: joinedSub2apiPush, rotationProgress: mother.rotationProgress, seatsInUse: remainingSeats?.inUse ?? null, seatsHeld: remainingSeats?.held ?? null, seatsOpen: remainingSeats?.remaining ?? null, seatSnapshot: mother.seatSnapshot || workspace.seatSnapshot || null };
+  return { ok, status: ok ? 200 : 207, kicked: kicked.map((child) => publicChild(child)), joined: joined.map((child) => publicChild(child)), acceptedSeats, teamJsonReady: pushAccounts.length, pendingSync: pendingSync.map((child) => publicChild(child)), kickFailures, joinFailures, quotaCheck, rotationLimitSkipped, kickWindow, kickAfterHours: kickWindow === 'time' ? kickAfterHours : null, dailyRotationUsage: rotationBudgetAfter, sub2apiPush: joinedSub2apiPush, motherEviction: null, postEvictionRefill: null, rotationProgress: mother.rotationProgress, seatsInUse: remainingSeats?.inUse ?? null, seatsHeld: remainingSeats?.held ?? null, seatsOpen: remainingSeats?.remaining ?? null, seatSnapshot: mother.seatSnapshot || workspace.seatSnapshot || null };
 }
 
 async function refillAllTeams() {
@@ -6269,6 +6554,29 @@ async function autoAcquireTeamJson(job, id) {
           await persist();
           return failed(observedSeatType(member?.seatType) ? 'seat_type_mismatch' : 'seat_type_unconfirmed');
         }
+        if ((mother.autoPromoteJoinedMembers === true || mother.autoEvictOriginalMother === true) && !isOwnerRoleValue(member?.role)) {
+          appendAutoJsonLog(job, child, 'owner_role', 'running', '正在将已入团小号设为 Team 所有者');
+          const promoted = await promoteJoinedMemberToOwner(mother, child, job.workspaceId);
+          const promotedMembership = membershipFor(child, mother.team, true);
+          if (promoted.ok) {
+            child.joinStatus = 'owner_confirmed';
+            child.ownerRoleStatus = 'applied';
+            child.ownerRoleUpdatedAt = now();
+            child.ownerRoleError = null;
+            promotedMembership.joinStatus = 'owner_confirmed';
+            promotedMembership.ownerRoleStatus = 'applied';
+            promotedMembership.role = 'account-owner';
+            member = promoted.member || { ...member, role: 'account-owner' };
+            const existingTeamToken = completeTeamJsonFor(child, mother);
+            if (existingTeamToken) upsertTeamOwnerFromChild(mother, child, job.workspaceId, existingTeamToken);
+            appendAutoJsonLog(job, child, 'owner_role', 'ready', '已将子号设置为 Team 所有者');
+          } else {
+            child.ownerRoleStatus = 'failed';
+            child.ownerRoleError = { status: promoted.status || 502, message: promoted.message || 'owner_role_failed', at: now() };
+            promotedMembership.ownerRoleStatus = 'failed';
+            appendAutoJsonLog(job, child, 'owner_role', 'warning', `设为所有者失败：${promoted.message || 'owner_role_failed'}`, Number(promoted.status));
+          }
+        }
         await persist();
         appendAutoJsonLog(job, child, 'member_check', 'ready', '已确认子号加入目标 Team');
         confirmedMembership = membershipFor(child, mother.team);
@@ -6311,6 +6619,10 @@ async function autoAcquireTeamJson(job, id) {
       const result = autoJsonResult(child, acquired, context);
       if (result.status !== 'ready') return result;
       const teamToken = completeTeamJsonFor(child, mother);
+      if (teamToken && childIsWorkspaceOwner(child, mother)) {
+        upsertTeamOwnerFromChild(mother, child, job.workspaceId, teamToken);
+        await persist();
+      }
       appendAutoJsonLog(job, child, 'team_json', 'ready', 'Team JSON 已核验并保存在本机');
       context.phase = 'quota';
       appendAutoJsonLog(job, child, 'quota', 'running', '正在使用 Team 授权查询真实额度');
@@ -6377,6 +6689,24 @@ async function runAutoJsonJob(job) {
       }
     }, job.concurrency);
     addHistory('自动获取 JSON', `处理 ${job.ids.length} 个 ${job.scope === 'team' ? 'Team' : 'Free'} 账号，成功 ${job.results.filter((result) => result.status === 'ready').length} 个，需要手动处理 ${job.results.filter((result) => result.status === 'needs_attention').length} 个`, job.results.every((result) => result.status === 'ready') ? 'success' : 'partial');
+    if (job.scope === 'team' && job.motherId) {
+      const mother = findMother(job.motherId);
+      if (mother && mother.autoEvictOriginalMother === true && !mother.originalMotherEvictedAt) {
+        await withTeamMaintenanceLock(mother.id, 'auto_json_mother_eviction', async () => {
+          const eviction = await evictOriginalMotherWithHandover(mother, { manual: false, requireFullSeats: true });
+          if (eviction.ok) {
+            appendAutoJsonLog(job, null, 'mother_eviction', 'ready', eviction.message);
+            if (state.settings.autoRefill === true && normalizeTeamRotationEnabled(mother.rotationEnabled)) {
+              appendAutoJsonLog(job, null, 'post_eviction_refill', 'running', '原母号已移出，自动补位已开启，正在补满空出的 1 个席位');
+              const refilled = await refillTeam(mother.id, { quotaChecked: true, skipMotherEviction: true });
+              appendAutoJsonLog(job, null, 'post_eviction_refill', refilled.ok ? 'ready' : 'warning', `原母号移出后补位结束：加入 ${refilled.joined?.length || 0} 个`);
+            }
+          } else if (!eviction.skipped) {
+            appendAutoJsonLog(job, null, 'mother_eviction', 'warning', eviction.message || '原母号未能自动移出', Number(eviction.upstreamStatus) || null);
+          }
+        }).catch(() => {});
+      }
+    }
     await persist();
   } catch {
     for (const id of job.ids) {
@@ -6579,7 +6909,7 @@ async function joinWorkspace(child, body, internal = {}) {
         return { ok: false, status: seatSelection.code === 'seat_type_capacity_exhausted' || seatSelection.code === 'seat_capacity_exhausted' ? 409 : 422, phase: 'seat_capacity', request: payload, ...seatSelection };
       }
     }
-    const promoteJoinedAccounts = state.settings?.promoteJoinedAccounts !== false;
+    const promoteJoinedAccounts = state.settings?.promoteJoinedAccounts !== false || mother.autoPromoteJoinedMembers === true || mother.autoEvictOriginalMother === true;
     const approvedRole = promoteJoinedAccounts ? 'account-owner' : 'standard-user';
     onProgress('approve', joinMode === 'invite' ? '正在接受 Team 邀请' : '正在同意加入申请');
     if (workspaceIdKey(body.workspaceId) !== configuredTeamKey(mother)) {
@@ -8429,7 +8759,9 @@ async function handleApi(req, res, url) {
       if (body.defaultSeatType !== undefined && !['default', 'prolite'].includes(String(body.defaultSeatType).trim().toLowerCase())) return sendJson(res, 400, { message: 'invalid_default_seat_type' });
       const imported = motherFromImportedAccount(body);
       const importedTeam = body.team !== undefined ? String(body.team || '').trim() : (body.accountId ? String(body.accountId).trim() : imported.team);
-      const mother = { ...imported, id: body.id || imported.id, email: String(body.email || imported.email), name: String(body.name || imported.name), team: importedTeam, teamName: String(body.teamName || body.displayName || ''), rotationMode: body.rotationMode === 'rotating' ? 'rotating' : 'fixed', rotationEnabled: normalizeTeamRotationEnabled(body.rotationEnabled ?? imported.rotationEnabled), defaultSeatType: normalizeDefaultSeatType(body.defaultSeatType, imported.defaultSeatType), dailyRotationLimit: normalizeDailyRotationLimit(body.dailyRotationLimit ?? imported.dailyRotationLimit), primaryOwnerEmail: String(body.primaryOwnerEmail || imported.primaryOwnerEmail || body.email || imported.email || ''), syncOwnerToSub2api: body.syncOwnerToSub2api !== false, sub2apiIntegrationId: sub2ApiConfigById(body.sub2apiIntegrationId)?.id || sub2ApiConfigs()[0]?.id || DEFAULT_SUB2API_ID, seats: body.seats == null ? imported.seats : Number(body.seats), used: body.used == null ? imported.used : Number(body.used), status: 'unconfigured', lastCheck: null };
+      const autoEvictOriginalMother = normalizeTeamFlag(body.autoEvictOriginalMother, false);
+      const autoPromoteJoinedMembers = normalizeTeamFlag(body.autoPromoteJoinedMembers, autoEvictOriginalMother);
+      const mother = { ...imported, id: body.id || imported.id, email: String(body.email || imported.email), name: String(body.name || imported.name), team: importedTeam, teamName: String(body.teamName || body.displayName || ''), rotationMode: body.rotationMode === 'rotating' ? 'rotating' : 'fixed', rotationEnabled: normalizeTeamRotationEnabled(body.rotationEnabled ?? imported.rotationEnabled), autoPromoteJoinedMembers, autoEvictOriginalMother, originalMotherEmail: String(body.originalMotherEmail || body.email || imported.email || '').trim(), originalMotherUserId: String(body.originalMotherUserId || imported.chatgptUserId || '').trim(), originalMotherEvictedAt: null, originalMotherEvictedEmail: null, defaultSeatType: normalizeDefaultSeatType(body.defaultSeatType, imported.defaultSeatType), dailyRotationLimit: normalizeDailyRotationLimit(body.dailyRotationLimit ?? imported.dailyRotationLimit), primaryOwnerEmail: String(body.primaryOwnerEmail || imported.primaryOwnerEmail || body.email || imported.email || ''), syncOwnerToSub2api: body.syncOwnerToSub2api !== false, sub2apiIntegrationId: sub2ApiConfigById(body.sub2apiIntegrationId)?.id || sub2ApiConfigs()[0]?.id || DEFAULT_SUB2API_ID, seats: body.seats == null ? imported.seats : Number(body.seats), used: body.used == null ? imported.used : Number(body.used), status: 'unconfigured', lastCheck: null };
       if (!body.teamName && !body.displayName) mother.teamName = imported.teamName || '';
       if (body.accountId !== undefined) mother.accountId = String(body.accountId || '').trim();
       if (mother.accountId) mother.team = mother.accountId;
@@ -8442,6 +8774,12 @@ async function handleApi(req, res, url) {
         const importedFields = Object.fromEntries(Object.entries(mother).filter(([, value]) => value !== '' && value !== null && value !== undefined));
         if (body.rotationEnabled === undefined && body.rotation_enabled === undefined) delete importedFields.rotationEnabled;
         if (body.syncOwnerToSub2api === undefined) delete importedFields.syncOwnerToSub2api;
+        if (body.autoPromoteJoinedMembers === undefined) delete importedFields.autoPromoteJoinedMembers;
+        if (body.autoEvictOriginalMother === undefined) delete importedFields.autoEvictOriginalMother;
+        if (duplicate.originalMotherEmail) delete importedFields.originalMotherEmail;
+        if (duplicate.originalMotherUserId) delete importedFields.originalMotherUserId;
+        if (duplicate.originalMotherEvictedAt) delete importedFields.originalMotherEvictedAt;
+        if (duplicate.originalMotherEvictedEmail) delete importedFields.originalMotherEvictedEmail;
         const defaultSeatTypeChanged = body.defaultSeatType !== undefined
           && normalizeDefaultSeatType(body.defaultSeatType) !== normalizeDefaultSeatType(duplicate.defaultSeatType);
         if (defaultSeatTypeChanged) {
@@ -8484,6 +8822,25 @@ async function handleApi(req, res, url) {
     return withTeamMaintenanceLock(segments[2], 'http_cancel_invitation', async () => {
       const result = await cancelTeamInvitation(segments[2], segments[4]);
       return sendJson(res, result.status, result.payload);
+    });
+  }
+  if (method === 'POST' && segments[1] === 'mothers' && segments[2] && segments[3] === 'promote-members' && !segments[4]) {
+    return withTeamMaintenanceLock(segments[2], 'http_promote_team_members', async () => {
+      const result = await promoteTeamMembersToOwner(segments[2], body);
+      return sendJson(res, result.status, result.payload);
+    });
+  }
+  if (method === 'POST' && segments[1] === 'mothers' && segments[2] && segments[3] === 'evict-original-mother' && !segments[4]) {
+    return withTeamMaintenanceLock(segments[2], 'http_evict_original_mother', async () => {
+      const mother = findMother(segments[2]);
+      if (!mother) return sendJson(res, 404, { ok: false, code: 'mother_not_found', message: '目标 Team 不存在' });
+      const requireFullSeats = body.requireFullSeats !== false;
+      const result = await evictOriginalMotherWithHandover(mother, { manual: true, requireFullSeats });
+      let postEvictionRefill = null;
+      if (result.ok && state.settings.autoRefill === true && normalizeTeamRotationEnabled(mother.rotationEnabled) && body.skipPostEvictionRefill !== true) {
+        postEvictionRefill = await refillTeam(mother.id, { quotaChecked: true, skipMotherEviction: true });
+      }
+      return sendJson(res, result.status || (result.ok ? 200 : 409), { ...result, postEvictionRefill, state: publicState({ includeHistory: false }) });
     });
   }
   if (method === 'PATCH' && segments[1] === 'mothers' && segments[2]) {
@@ -8538,6 +8895,15 @@ async function handleApi(req, res, url) {
       if (body.rotationMode !== undefined) mother.rotationMode = body.rotationMode === 'rotating' ? 'rotating' : 'fixed';
       if (body.syncOwnerToSub2api !== undefined) mother.syncOwnerToSub2api = body.syncOwnerToSub2api === true;
       if (body.rotationEnabled !== undefined) mother.rotationEnabled = normalizeTeamRotationEnabled(body.rotationEnabled, mother.rotationEnabled);
+      if (body.autoPromoteJoinedMembers !== undefined) mother.autoPromoteJoinedMembers = normalizeTeamFlag(body.autoPromoteJoinedMembers, mother.autoPromoteJoinedMembers);
+      if (body.autoEvictOriginalMother !== undefined) {
+        mother.autoEvictOriginalMother = normalizeTeamFlag(body.autoEvictOriginalMother, mother.autoEvictOriginalMother);
+        if (mother.autoEvictOriginalMother) {
+          if (body.autoPromoteJoinedMembers === undefined) mother.autoPromoteJoinedMembers = true;
+          if (!mother.originalMotherEvictedAt && !mother.originalMotherEmail && mother.email) mother.originalMotherEmail = String(mother.email).trim();
+          if (!mother.originalMotherEvictedAt && !mother.originalMotherUserId && mother.chatgptUserId) mother.originalMotherUserId = String(mother.chatgptUserId).trim();
+        }
+      }
       if (body.defaultSeatType !== undefined) mother.defaultSeatType = nextDefaultSeatType;
       if (body.dailyRotationLimit !== undefined) mother.dailyRotationLimit = normalizeDailyRotationLimit(body.dailyRotationLimit, mother.dailyRotationLimit);
       if (body.sub2apiIntegrationId !== undefined) mother.sub2apiIntegrationId = String(body.sub2apiIntegrationId);
@@ -9123,7 +9489,7 @@ function canHandleScopedMutationConcurrently(req) {
   if (['/api/maintenance/check', '/api/maintenance/check-all', '/api/maintenance/refill', '/api/maintenance/refill-all', '/api/sub2api/team-push'].includes(pathname)) return true;
   if (/^\/api\/mothers\/[^/]+$/.test(pathname)) return true;
   if (/^\/api\/mothers\/[^/]+\/recover$/.test(pathname)) return true;
-  if (/^\/api\/mothers\/[^/]+\/(billing-preview|sync|probe|member-kick-timers|invitations)$/.test(pathname)) return true;
+  if (/^\/api\/mothers\/[^/]+\/(billing-preview|sync|probe|member-kick-timers|invitations|promote-members|evict-original-mother)$/.test(pathname)) return true;
   if (/^\/api\/children\/[^/]+\/(join|kick|team-quota)$/.test(pathname)) return true;
   return false;
 }

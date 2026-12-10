@@ -209,6 +209,15 @@ export default function UserGuideView({ onNavigate }) {
         <p>自动化默认关闭。开启后，补位和候选池准备可能按协议或 Roxy 配置获取授权。手动「检测额度」只查询已有授权的额度，不会开启自动化或启动浏览器；需要单独获取 JSON 时，到 Free账号管理操作。</p>
         <div className="guide-actions"><GoTo page="settings" /><GoTo page="history" /></div>
       </GuideDetail>
+      <GuideDetail title="小号自动设为所有者与拉满移出原母号怎么用？">
+        <ol>
+          <li>在 Team管理中编辑目标 Team，可按空间单独开启「入团小号自动设为所有者」与「拉满后自动移出原母号并交接」（开启后者会自动勾选前者）。</li>
+          <li>已入团的普通成员也可以在 Team 详情页点击「一键设为所有者」，批量提升为 <code>account-owner</code>。</li>
+          <li>触发移出原母号前（无论是自动还是手动点击「移出原母号并交接」），系统都会严格校验：席位已满、所有已入团小号均已确认远端 <code>account-owner</code> 身份、所有已入团小号均已保存有效 Team JSON，且接班所有者通过实时管理接口权限测试。</li>
+          <li>移出原母号成功后，管理权会自动交接给有效期最新的接班所有者并记录 <code>originalMotherEvictedAt</code>（避免重复移出）；若已开启「自动补满席位」，系统会自动再补 1 个小号填满空出的席位。</li>
+        </ol>
+        <GoTo page="teams" />
+      </GuideDetail>
       <GuideDetail title="如何移除成员，再删除本地账号？">
         <ol>
           <li>仍在 Team 成员列表中的账号不能直接删除。先在 Free账号管理选择正确 Team，使用单个或批量「移除成员」。</li>
