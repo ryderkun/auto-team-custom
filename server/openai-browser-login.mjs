@@ -1,6 +1,7 @@
 import puppeteer from 'puppeteer-core';
 import { resolveSentinelExecutablePath } from './openai-sentinel.mjs';
 import { RoxyBrowserError } from './roxy-browser.mjs';
+import { LocalBrowserError } from './local-browser.mjs';
 
 const AUTH_ORIGIN = 'https://auth.openai.com';
 const MAX_STEPS = 240;
@@ -19,6 +20,7 @@ const ERROR_MESSAGES = {
   browser_oauth_callback_invalid: '回调地址与原始授权任务不匹配，已停止本次登录',
   browser_oauth_callback_error: '官方授权未完成，请在浏览器检查授权结果',
   browser_oauth_page_unsupported: '遇到未知授权页面，需在浏览器手动确认',
+  phone_verification_required: '官方要求绑定或验证手机号，请在浏览器手动处理后再重试',
   browser_oauth_verification_required: '官方要求安全或额外验证，需在浏览器手动完成',
   browser_oauth_credentials_rejected: '官方未接受本次登录信息，请检查账号或在浏览器重试',
   browser_oauth_totp_required: '当前账号需要有效的六位 2FA 验证码',
@@ -75,7 +77,7 @@ function logUnknownBrowserFailure(error, navigation) {
 }
 
 function classifyBrowserFailure(error, { navigation = false } = {}) {
-  if (error instanceof BrowserOAuthError || error instanceof RoxyBrowserError) return error;
+  if (error instanceof BrowserOAuthError || error instanceof RoxyBrowserError || error instanceof LocalBrowserError) return error;
   // Raw Chromium/CDP messages can contain credentials, proxy addresses and the
   // OAuth URL. Inspect them only here; expose fixed codes and messages below.
   const detail = `${String(error?.name || '')} ${String(error?.code || '')} ${String(error?.message || '')}`;
@@ -148,7 +150,12 @@ export function validateBrowserOAuthCallback(value, { redirect, state }) {
 
 function assertAuthPage(value) {
   const url = urlFor(value, 'browser_oauth_page_unsupported');
+  if (url.origin === AUTH_ORIGIN && /^\/(?:add-phone|phone-verification|verify-phone)(?:\/.*)?$/i.test(url.pathname)) {
+    try { console.warn('[browser-oauth] phone verification page', JSON.stringify({ origin: url.origin, pathname: url.pathname })); } catch { /* ignore */ }
+    throw new BrowserOAuthError('phone_verification_required', { status: 403, browserRequired: true, needsInput: true });
+  }
   if (url.origin !== AUTH_ORIGIN || !SAFE_PAGES.test(url.pathname)) {
+    try { console.warn('[browser-oauth] unsupported auth page', JSON.stringify({ origin: url.origin, pathname: url.pathname })); } catch { /* ignore */ }
     throw new BrowserOAuthError('browser_oauth_page_unsupported');
   }
   return url;
@@ -401,6 +408,10 @@ export async function completeBrowserOAuth({
   authUrl, expectedState, state = expectedState, redirectUri, workspaceId = '', workspaceMode = 'team', email, password,
   getTotpCode, proxy = null, timeoutMs = 120000, onProgress = () => {},
   launch = (options) => puppeteer.launch(options), executablePath, acquireSession,
+  startProgressPhase = 'roxy_start',
+  startProgressMessage = '正在打开账号绑定的 Roxy 窗口',
+  leftOpenMessage = '本次授权未完成，已保留 Roxy 有头窗口，请查看官方提示后手动处理',
+  cleanupFailedMessage = 'Roxy 窗口关闭未完成，请在 Roxy 中检查并关闭本次窗口',
 }) {
   const validated = validateBrowserOAuthOptions({ authUrl, state, redirectUri, workspaceMode, workspaceId });
   const normalizedProxy = acquireSession ? null : normalizeProxy(proxy);
@@ -417,7 +428,7 @@ export async function completeBrowserOAuth({
   const execute = async () => {
     let page;
     if (acquireSession) {
-      progress('roxy_start', '正在打开账号绑定的 Roxy 窗口');
+      progress(startProgressPhase, startProgressMessage);
       ownedSession = await acquireSession({ timeoutMs: Math.max(1, deadline - Date.now()) });
       if (cancelled) { await ownedSession.close(); return; }
       page = ownedSession.page;
@@ -451,13 +462,43 @@ export async function completeBrowserOAuth({
     page.on('request', async (request) => {
       try {
         if (request.isInterceptResolutionHandled?.()) return;
+        if (failure || cancelled) {
+          await request.abort().catch(() => {});
+          return;
+        }
         const raw = request.url();
-        const url = urlFor(raw, 'browser_oauth_page_unsupported');
         const mainNavigation = request.isNavigationRequest() && request.frame() === page.mainFrame();
+        if (!mainNavigation && (raw.startsWith('data:') || raw.startsWith('blob:'))) {
+          await request.continue();
+          return;
+        }
+        let url;
+        if (mainNavigation) {
+          url = urlFor(raw, 'browser_oauth_page_unsupported');
+        } else {
+          try {
+            url = new URL(String(raw || ''));
+            if (url.username || url.password) throw new Error();
+          } catch {
+            throw new BrowserOAuthError('browser_oauth_page_unsupported', { status: 400 });
+          }
+        }
         if (mainNavigation && url.origin === validated.redirect.origin && url.pathname === validated.redirect.pathname) {
           callbackUrl = validateBrowserOAuthCallback(raw, validated);
           if (workspaceMode === 'team' && !workspaceSelected) failure = new BrowserOAuthError('browser_oauth_workspace_unconfirmed');
           await request.abort();
+          return;
+        }
+        if (mainNavigation && url.origin === AUTH_ORIGIN && /^\/(?:add-phone|phone-verification|verify-phone)(?:\/.*)?$/i.test(url.pathname)) {
+          try { console.warn('[browser-oauth] phone verification page', JSON.stringify({ origin: url.origin, pathname: url.pathname })); } catch { /* ignore */ }
+          failure ||= new BrowserOAuthError('phone_verification_required', { status: 403, browserRequired: true, needsInput: true });
+          await request.continue().catch(() => {});
+          return;
+        }
+        if (mainNavigation && url.origin === AUTH_ORIGIN && /^\/(?:api\/accounts\/email-otp\/send|email-verification)(?:\/.*)?$/i.test(url.pathname)) {
+          try { console.warn('[browser-oauth] email verification page', JSON.stringify({ origin: url.origin, pathname: url.pathname })); } catch { /* ignore */ }
+          failure ||= new BrowserOAuthError('browser_oauth_verification_required', { status: 403, browserRequired: true, needsInput: true });
+          await request.continue().catch(() => {});
           return;
         }
         if (mainNavigation) assertAuthPage(raw);
@@ -631,12 +672,12 @@ export async function completeBrowserOAuth({
     try {
       const keepOpen = !completed && ownedSession?.keepOpenOnFailure === true;
       await ownedSession?.close(keepOpen ? { keepOpen: true } : undefined);
-      if (keepOpen) progress('roxy_window_left_open', '本次授权未完成，已保留 Roxy 有头窗口，请查看官方提示后手动处理');
+      if (keepOpen) progress('roxy_window_left_open', leftOpenMessage);
     }
     catch {
       // Cleanup must not discard an already captured, validated OAuth code
       // or hide the actual official verification failure.
-      progress('roxy_cleanup_failed', 'Roxy 窗口关闭未完成，请在 Roxy 中检查并关闭本次窗口');
+      progress('roxy_cleanup_failed', cleanupFailedMessage);
     }
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});

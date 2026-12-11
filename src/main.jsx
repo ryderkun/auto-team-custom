@@ -29,6 +29,7 @@ const historyPageSizeOptions = [20, 50, 100];
 const defaultProxySettings = { enabled: false, localProxyEnabled: false, localProxyUrl: 'http://127.0.0.1:7897', strategy: 'failover', timeoutMs: 15000, maxRetries: 2, entries: [] };
 const defaultSub2Api = { id: 'sub2api_default', name: '默认 Sub2API', baseUrl: '', apiKey: '', groupId: null, groupName: '', enabled: false, apiKeySet: false };
 const defaultRoxySettings = { enabled: false, headless: false, useProxyPool: false, concurrency: 1, baseUrl: 'http://127.0.0.1:50000', apiKeySet: false, workspaceId: '', profiles: [] };
+const defaultLocalBrowserSettings = { enabled: false, browser: 'auto', executablePath: '', headless: false, concurrency: 1, keepOpenOnFailure: false };
 // Vite proxies /api during development, keeping session cookies same-origin.
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 const API_TOKEN_STORAGE_KEY = 'team_rotation_api_token';
@@ -158,6 +159,7 @@ function mergedIntegrations(current, source = {}) {
     sub2apis,
     mailbox: { ...(current.mailbox || {}), ...(source.mailbox || {}) },
     roxy: { ...defaultRoxySettings, ...(current.roxy || {}), ...(source.roxy || {}), profiles: Array.isArray(source.roxy?.profiles) ? source.roxy.profiles : (current.roxy?.profiles || []) },
+    localBrowser: { ...defaultLocalBrowserSettings, ...(current.localBrowser || {}), ...(source.localBrowser || {}) },
   };
 }
 
@@ -683,6 +685,7 @@ function App({ onLogout }) {
     sub2apis: [defaultSub2Api],
     mailbox: { serviceType: 'manual', endpoint: '', apiKey: '', enabled: false },
     roxy: defaultRoxySettings,
+    localBrowser: defaultLocalBrowserSettings,
   });
   const [showIntegration, setShowIntegration] = useState(null);
   const [roxyConcurrencySaving, setRoxyConcurrencySaving] = useState(false);
@@ -1184,7 +1187,7 @@ function App({ onLogout }) {
       await apiRequest('/api/integrations', { method: 'PATCH', body: JSON.stringify(type === 'sub2api' ? { sub2apis: next } : { [type]: next }) });
       setShowIntegration(null);
       await refreshState(false);
-      notify(`${type === 'sub2api' ? 'Sub2API' : type === 'roxy' ? 'RoxyBrowser' : '邮箱 / 接码'}配置已保存`);
+      notify(`${type === 'sub2api' ? 'Sub2API' : type === 'roxy' ? 'RoxyBrowser' : type === 'localBrowser' ? '本机 Chrome / Edge' : '邮箱 / 接码'}配置已保存`);
       return true;
     } catch (error) { notify(`集成配置保存失败：${error.message}`, 'error'); return false; }
   }
@@ -2086,7 +2089,7 @@ function App({ onLogout }) {
       {view === 'vault' && <MotherVaultView apiRequest={apiRequest} notify={notify} />}
       {view === 'mailbox' && <MailboxVaultView apiRequest={apiRequest} notify={notify} />}
       {view === 'guide' && <UserGuideView onNavigate={(target) => { if (target === 'exports') openAccountExports(); else setView(target); window.scrollTo(0, 0); }} />}
-      {view === 'free' && <FreeAccountsView children={filteredAccounts} allChildren={accountRecords} mothers={mothers} loading={isProcessing} search={search} setSearch={setSearch} setShowImport={() => setShowImport(true)} addAccount={() => openAccount()} exportSub2Api={exportSub2Api} quickExportSub2Api={quickExportSub2Api} pushSub2Api={pushSub2Api} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} removeChild={removeChild} deleteFreeAccount={deleteFreeAccount} batchDeleteLocalAccounts={batchDeleteLocalAccounts} openJsonImport={openJsonImport} editAccount={openAccount} acquireAccount={acquireAccount} submitAccountCallback={submitAccountCallback} generateTeamAuthLink={generateTeamAuthLink} teamAuthBusy={teamAuthBusy} acquireMissingFreeJson={acquireMissingFreeJson} acquireStates={acquireStates} batchAcquire={batchAcquire} concurrency={concurrency} autoJson={autoJson} startAutoJson={startAutoJson} jsonMotherId={jsonMotherId} setJsonMotherId={setJsonMotherId} roxyEnabled={integrations.roxy?.enabled === true} roxyConcurrency={integrations.roxy?.concurrency || 1} roxyConcurrencySaving={roxyConcurrencySaving} saveRoxyConcurrency={saveRoxyConcurrency} refreshTeamQuota={refreshTeamQuota} quotaRefreshStates={quotaRefreshStates} batchQuota={batchQuota} refreshAllTeamQuotas={refreshAllTeamQuotas} batchRemoval={batchRemoval} openBatchRemoval={(motherId) => setBatchRemovalDialog({ motherId })} />}
+      {view === 'free' && <FreeAccountsView children={filteredAccounts} allChildren={accountRecords} mothers={mothers} loading={isProcessing} search={search} setSearch={setSearch} setShowImport={() => setShowImport(true)} addAccount={() => openAccount()} exportSub2Api={exportSub2Api} quickExportSub2Api={quickExportSub2Api} pushSub2Api={pushSub2Api} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} removeChild={removeChild} deleteFreeAccount={deleteFreeAccount} batchDeleteLocalAccounts={batchDeleteLocalAccounts} openJsonImport={openJsonImport} editAccount={openAccount} acquireAccount={acquireAccount} submitAccountCallback={submitAccountCallback} generateTeamAuthLink={generateTeamAuthLink} teamAuthBusy={teamAuthBusy} acquireMissingFreeJson={acquireMissingFreeJson} acquireStates={acquireStates} batchAcquire={batchAcquire} concurrency={concurrency} autoJson={autoJson} startAutoJson={startAutoJson} jsonMotherId={jsonMotherId} setJsonMotherId={setJsonMotherId} roxyEnabled={integrations.roxy?.enabled === true} roxyConcurrency={integrations.roxy?.concurrency || 1} localBrowserEnabled={integrations.localBrowser?.enabled === true} localBrowserConcurrency={integrations.localBrowser?.concurrency || 1} roxyConcurrencySaving={roxyConcurrencySaving} saveRoxyConcurrency={saveRoxyConcurrency} refreshTeamQuota={refreshTeamQuota} quotaRefreshStates={quotaRefreshStates} batchQuota={batchQuota} refreshAllTeamQuotas={refreshAllTeamQuotas} batchRemoval={batchRemoval} openBatchRemoval={(motherId) => setBatchRemovalDialog({ motherId })} />}
       {view === 'history' && <HistoryView history={history} page={historyPage} pageSize={historyPageSize} meta={historyMeta} loading={historyLoading} error={historyError} onPageChange={changeHistoryPage} onPageSizeChange={changeHistoryPageSize} onRetry={reloadHistory} onSelect={setSelectedHistory} />}
       {view === 'settings' && <SettingsView autoRefill={autoRefill} setAutoRefill={setAutoRefill} quotaCheckReauthMode={quotaCheckReauthMode} setQuotaCheckReauthMode={setQuotaCheckReauthMode} promoteJoinedAccounts={promoteJoinedAccounts} setPromoteJoinedAccounts={setPromoteJoinedAccounts} joinMode={joinMode} setJoinMode={setJoinMode} threshold={threshold} setThreshold={setThreshold} checkInterval={checkInterval} setCheckInterval={setCheckInterval} concurrency={concurrency} setConcurrency={setConcurrency} kickWindow={kickWindow} setKickWindow={setKickWindow} kickAfterHours={kickAfterHours} setKickAfterHours={setKickAfterHours} delayedKickEnabled={delayedKickEnabled} setDelayedKickEnabled={setDelayedKickEnabled} delayedKickMinutes={delayedKickMinutes} setDelayedKickMinutes={setDelayedKickMinutes} saveSettings={saveSettings} versionInfo={versionInfo} />}
       {view === 'integrations' && <IntegrationsView integrations={integrations} openIntegration={setShowIntegration} proxy={proxySettings} openProxy={() => setShowProxy(true)} />}
@@ -2105,6 +2108,7 @@ function App({ onLogout }) {
     {showIntegration === 'sub2api' && <Sub2ApiModal configs={integrations.sub2apis || []} mothers={mothers} onClose={() => setShowIntegration(null)} onSave={(next) => saveIntegration('sub2api', next)} />}
     {showIntegration === 'mailbox' && <IntegrationModal type="mailbox" config={integrations.mailbox} onClose={() => setShowIntegration(null)} onSave={(next) => saveIntegration('mailbox', next)} />}
     {showIntegration === 'roxy' && <Modal title="RoxyBrowser 配置" className="roxy-config-modal" onClose={() => setShowIntegration(null)}><RoxyIntegrationForm compact config={integrations.roxy || defaultRoxySettings} accounts={children} proxySettings={proxySettings} onSave={(next) => saveIntegration('roxy', next)} onCheck={(next) => apiRequest('/api/integrations/roxy/check', { method: 'POST', body: JSON.stringify({ roxy: next }) })} /></Modal>}
+    {showIntegration === 'localBrowser' && <Modal title="本机 Chrome / Edge 自动登录" className="roxy-config-modal" onClose={() => setShowIntegration(null)}><LocalBrowserIntegrationForm config={integrations.localBrowser || defaultLocalBrowserSettings} onSave={(next) => saveIntegration('localBrowser', next)} onCheck={(next) => apiRequest('/api/integrations/local-browser/check', { method: 'POST', body: JSON.stringify({ localBrowser: next }) })} /></Modal>}
     {showProxy && <ProxyModal proxy={proxySettings} onClose={() => setShowProxy(false)} onSave={saveProxySettings} onAdd={addProxyEntries} onRemove={removeProxyEntry} onRemoveMany={removeProxyEntries} />}
     {showTeamDetail && <TeamDetailModal team={teamRecords.find((item) => item.id === detailTeamId) || null} accounts={accountRecords} inviteTeamChildren={inviteTeamChildren} refreshInvitationCapacity={refreshInvitationCapacity} cancelTeamInvitation={cancelTeamInvitation} openTeamAccounts={openTeamAccounts} onClose={() => setShowTeamDetail(false)} runCheck={runCheck} refillSeats={refillSeats} setSelectedTeam={setSelectedTeam} openTeam={openMother} manageMother={openMotherManager} exportTeamSub2Api={exportTeamSub2Api} quickExportTeamSub2Api={quickExportTeamSub2Api} pushTeamSub2Api={pushTeamSub2Api} promoteTeamMembers={promoteTeamMembers} evictOriginalMother={evictOriginalMother} updateMemberKickTimers={updateMemberKickTimers} submitAccountCallback={submitAccountCallback} automationEnabled={autoRefill && (teamRecords.find((item) => item.id === detailTeamId)?.mother?.rotationEnabled !== false)} kickWindow={kickWindow} kickAfterHours={kickAfterHours} delayedKickEnabled={delayedKickEnabled} joinMode={effectiveJoinMode} />}
     {managedMotherId && <MotherManagerModal mother={mothers.find((item) => item.id === managedMotherId)} action={managerAction} onClose={() => setManagedMotherId(null)} onSave={(fields) => manageMother(managedMotherId, 'save', fields)} onProbe={() => manageMother(managedMotherId, 'probe')} onRecover={(fields) => manageMother(managedMotherId, 'recover', fields)} onDelete={() => deleteMother(managedMotherId)} />}
@@ -2637,7 +2641,7 @@ function TeamJsonQuota({ workflow, account, onRefresh, refreshState, disabled, m
   </div>;
 }
 
-function FreeAccountsView({ children, allChildren, mothers, loading = false, search, setSearch, setShowImport, addAccount, exportSub2Api, quickExportSub2Api, pushSub2Api, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, removeChild, deleteFreeAccount, batchDeleteLocalAccounts, openJsonImport, editAccount, acquireAccount, submitAccountCallback, generateTeamAuthLink, teamAuthBusy = false, acquireMissingFreeJson, acquireStates, batchAcquire, concurrency, autoJson, startAutoJson, jsonMotherId, setJsonMotherId, roxyEnabled = false, roxyConcurrency = 1, roxyConcurrencySaving = false, saveRoxyConcurrency, refreshTeamQuota, quotaRefreshStates = {}, batchQuota, refreshAllTeamQuotas, batchRemoval, openBatchRemoval }) {
+function FreeAccountsView({ children, allChildren, mothers, loading = false, search, setSearch, setShowImport, addAccount, exportSub2Api, quickExportSub2Api, pushSub2Api, exportTeamSub2Api, quickExportTeamSub2Api, pushTeamSub2Api, removeChild, deleteFreeAccount, batchDeleteLocalAccounts, openJsonImport, editAccount, acquireAccount, submitAccountCallback, generateTeamAuthLink, teamAuthBusy = false, acquireMissingFreeJson, acquireStates, batchAcquire, concurrency, autoJson, startAutoJson, jsonMotherId, setJsonMotherId, roxyEnabled = false, roxyConcurrency = 1, localBrowserEnabled = false, localBrowserConcurrency = 1, roxyConcurrencySaving = false, saveRoxyConcurrency, refreshTeamQuota, quotaRefreshStates = {}, batchQuota, refreshAllTeamQuotas, batchRemoval, openBatchRemoval }) {
   const [filter, setFilter] = useState('all');
   const [selectedAccountIds, setSelectedAccountIds] = useState([]);
   const [batchDeleting, setBatchDeleting] = useState(false);
@@ -2917,7 +2921,7 @@ function FreeAccountsView({ children, allChildren, mothers, loading = false, sea
           <option value="">全部 Team · 总览 ({mothers.length})</option>
           {mothers.map((mother) => <option key={mother.id} value={mother.id}>{teamDisplayName(mother)} · {mother.email}</option>)}
         </select>
-        <span className="account-login-method">登录方式：{roxyEnabled ? `Roxy 窗口 · ${roxyConcurrency} 并发` : '纯协议'}</span>
+        <span className="account-login-method">登录方式：{roxyEnabled ? `Roxy 窗口 · ${roxyConcurrency} 并发` : localBrowserEnabled ? `本机 Chrome/Edge · ${localBrowserConcurrency} 并发` : '纯协议'}</span>
         <small>{!mothers.length ? '先到 Team 管理添加母号' : !targetMother ? '逐个显示各 Team 授权；批量获取、导出和推送前请选择具体 Team。' : autoCandidateCount ? `${autoCandidateCount} 个待获取 · 已成功 ${completedAutoCount} 个跳过 · 仅操作当前 Team` : completedAutoCount ? `此 Team 的 ${completedAutoCount} 个账号已获取成功，无需重复授权` : '此 Team 暂无可获取账号，请先从母号邀请子号'}</small>
       </div>
       {(automaticBusy || job || autoJson?.error) && <div className="auto-json-panel" aria-live="polite">
@@ -3204,18 +3208,112 @@ function IntegrationsView({ integrations, openIntegration, proxy, openProxy }) {
   const mailboxReady = integrations.mailbox?.enabled && (integrations.mailbox.endpoint || integrations.mailbox.apiKeySet || integrations.mailbox.apiKey);
   const proxyReady = proxy?.enabled && proxy?.entries?.length;
   const roxy = integrations.roxy || defaultRoxySettings;
-  const roxySummary = !roxy.enabled ? '未启用 · 纯协议登录' : roxy.profileMode === 'pooled'
+  const localBrowser = integrations.localBrowser || defaultLocalBrowserSettings;
+  const roxySummary = !roxy.enabled ? (localBrowser.enabled ? '未启用 · 当前使用本机 Chrome/Edge' : '未启用 · 纯协议登录') : roxy.profileMode === 'pooled'
     ? `环境复用 · 最多 ${roxy.poolSize || 3} 个环境 · ${Math.min(roxy.concurrency || 1, roxy.poolSize || 3)} 有效并发`
     : `Roxy 浏览器登录 · ${roxy.concurrency || 1} 并发 · ${roxy.profiles?.length || 0} 个账号已绑定`;
+  const localBrowserLabel = localBrowser.browser === 'chrome' ? 'Chrome' : localBrowser.browser === 'edge' ? 'Edge' : localBrowser.browser === 'custom' ? '自定义路径' : '自动检测 Chrome/Edge';
+  const localBrowserSummary = localBrowser.enabled
+    ? `${localBrowserLabel} · ${localBrowser.headless ? '无头' : '有头窗口'} · ${localBrowser.concurrency || 1} 并发`
+    : '未启用 · 无需安装 Roxy，直接调用本机 Chrome/Edge 隔离窗口自动登录';
   return <section className="integrations-layout">
     <section className="content-panel integration-panel">
       <div className="content-toolbar"><div><h2>服务连接</h2></div></div>
       <div className="integration-item"><div className="integration-logo sub2api">S2</div><div><strong>Sub2API</strong><span>{readySub2Apis.length} / {sub2apis.length} 个连接可用</span></div><span className="connected">{readySub2Apis.length ? '已配置' : '未配置'}</span><button className="button ghost" onClick={() => openIntegration('sub2api')}><Settings2 size={14} />管理</button></div>
       <div className="integration-item"><div className="integration-logo mail"><Mail size={16} /></div><div><strong>邮箱 / 接码</strong><span>{integrations.mailbox?.serviceType === 'email-api' ? '邮箱 API' : integrations.mailbox?.serviceType === 'sms-api' ? '短信 API' : '手动接码'}</span></div><span className="connected">{mailboxReady ? '已配置' : '未配置'}</span><button className="button ghost" onClick={() => openIntegration('mailbox')}><Settings2 size={14} />配置</button></div>
       <div className="integration-item proxy-integration-item"><div className="integration-logo proxy"><SlidersHorizontal size={16} /></div><div><strong>代理池</strong><span>{proxy?.entries?.length ? `${proxy.entries.length} 条代理 · ${proxy.strategy === 'round_robin' ? '轮询' : '故障切换'}` : '尚无代理'}</span></div><span className="connected">{proxyReady ? '已启用' : proxy?.entries?.length ? '未启用' : '未配置'}</span><button className="button ghost" onClick={openProxy}><Settings2 size={14} />配置</button></div>
+      <div className="integration-item"><div className="integration-logo roxy"><Plug size={16} /></div><div><strong>本机 Chrome / Edge</strong><span>{localBrowserSummary}</span></div><span className="connected">{localBrowser.enabled ? '已启用' : '未启用'}</span><button className="button ghost" onClick={() => openIntegration('localBrowser')}><Settings2 size={14} />配置</button></div>
       <div className="integration-item"><div className="integration-logo roxy"><Plug size={16} /></div><div><strong>RoxyBrowser</strong><span>{roxySummary}</span></div><span className="connected">{integrations.roxy?.enabled ? '已启用' : '未启用'}</span><button className="button ghost" onClick={() => openIntegration('roxy')}><Settings2 size={14} />配置</button></div>
     </section>
   </section>;
+}
+
+function LocalBrowserIntegrationForm({ config, onSave, onCheck }) {
+  const [form, setForm] = useState({ ...defaultLocalBrowserSettings, ...(config || {}) });
+  const [checking, setChecking] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [checkResult, setCheckResult] = useState(null);
+  const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
+
+  async function runCheck() {
+    setChecking(true);
+    try {
+      const payload = await onCheck(form);
+      setCheckResult({ ok: true, ...payload });
+    } catch (error) {
+      setCheckResult({ ok: false, message: error.message });
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function submit() {
+    setSaving(true);
+    try {
+      await onSave({
+        enabled: form.enabled === true,
+        browser: form.browser || 'auto',
+        executablePath: String(form.executablePath || '').trim(),
+        headless: form.headless === true,
+        concurrency: Number(form.concurrency) || 1,
+        keepOpenOnFailure: form.keepOpenOnFailure === true,
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <div className="form-grid">
+    <div className="wide modal-intro">直接启动本机已安装的 Chrome 或 Edge 隔离临时窗口自动填表登录（邮箱、密码、2FA、选空间并自动回传回调），每次登录会话互相隔离，不污染日常浏览器。若本机已开启代理池或前置代理会自动跟随，未配置时默认沿用系统代理。</div>
+    <div className="wide team-rotation-setting">
+      <div><span>启用本机 Chrome / Edge 自动登录</span><small>开启后会自动接管 Free / Team 账号自动获取 JSON，并自动关闭 Roxy 以避免冲突。</small></div>
+      <Toggle checked={form.enabled === true} onChange={(value) => update('enabled', value)} />
+    </div>
+    <label className="wide">
+      <span>浏览器内核</span>
+      <div className="segmented modal-segmented">
+        {[['auto', '自动检测'], ['chrome', 'Google Chrome'], ['edge', 'Microsoft Edge'], ['custom', '自定义路径']].map(([id, label]) => (
+          <button type="button" key={id} className={(form.browser || 'auto') === id ? 'selected' : ''} onClick={() => update('browser', id)}>{label}</button>
+        ))}
+      </div>
+    </label>
+    {form.browser === 'custom' && <label className="wide">
+      <span>浏览器可执行文件完整路径</span>
+      <input value={form.executablePath || ''} onChange={(event) => update('executablePath', event.target.value)} placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe" />
+    </label>}
+    <label className="wide">
+      <span>窗口模式</span>
+      <div className="segmented modal-segmented">
+        {[[false, '有头 · 实际打开窗口（推荐）'], [true, '无头 · 后台运行']].map(([val, label]) => (
+          <button type="button" key={String(val)} className={(form.headless === true) === val ? 'selected' : ''} onClick={() => update('headless', val)}>{label}</button>
+        ))}
+      </div>
+      <small className="field-hint">真实有头窗口更容易通过官方风控检测，也方便观察登录进度。</small>
+    </label>
+    <label className="wide">
+      <span>同时打开窗口数（并发）</span>
+      <div className="segmented modal-segmented">
+        {[1, 2, 3].map((count) => (
+          <button type="button" key={count} className={(Number(form.concurrency) || 1) === count ? 'selected' : ''} onClick={() => update('concurrency', count)}>{count === 1 ? '1 个（稳妥）' : `${count} 个并发`}</button>
+        ))}
+      </div>
+    </label>
+    <div className="wide team-rotation-setting">
+      <div><span>失败时保留窗口</span><small>仅在有头模式下生效；遇到额外人机验证或手机验证时保留窗口方便直接查看处理。</small></div>
+      <Toggle checked={form.keepOpenOnFailure === true} disabled={form.headless === true} onChange={(value) => update('keepOpenOnFailure', value)} />
+    </div>
+    {checkResult && <div className="wide modal-intro" style={{ color: checkResult.ok ? 'var(--ok)' : 'var(--danger)' }}>
+      <div>{checkResult.message}</div>
+      {checkResult.browsers && <div style={{ marginTop: 4, fontSize: 12, color: 'var(--muted)' }}>
+        Chrome：{checkResult.browsers.chrome || '未检测到'}<br />
+        Edge：{checkResult.browsers.edge || '未检测到'}
+      </div>}
+    </div>}
+    <div className="wide modal-foot">
+      <button type="button" className="button ghost" disabled={checking} onClick={runCheck}><RefreshCw size={14} className={checking ? 'spin' : ''} />{checking ? '检测中...' : '检测本机浏览器'}</button>
+      <button type="button" className="button primary" disabled={saving} onClick={submit}>{saving ? '保存中...' : '保存配置'}</button>
+    </div>
+  </div>;
 }
 function Toggle({ checked, onChange, disabled = false }) { return <button type="button" className={`toggle ${checked ? 'checked' : ''}`} onClick={() => onChange(!checked)} aria-label={checked ? '关闭' : '开启'} aria-pressed={checked} disabled={disabled}><span /></button>; }
 

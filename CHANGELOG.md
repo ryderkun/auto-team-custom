@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.5 - 2026-12-12
+
+- Added local Chrome / Edge isolated browser auto-login mode (`server/local-browser.mjs`, `POST /api/integrations/local-browser/check`, and Integrations UI) so Free/Team OAuth login can launch a local Chrome or Edge window without requiring RoxyBrowser, with configurable headed/headless mode, concurrency (1–3), failure window retention, and proxy/relay support.
+- Fixed `POST /api/mothers` so manually creating a Team with `defaultSeatType: 'default'` and no access token yet saves locally instead of failing with `workspace_owner_token_required`.
+- Improved browser OAuth handling (`server/openai-browser-login.mjs`): allow `data:`/`blob:` subresources, classify `/add-phone` as `phone_verification_required` and `/api/accounts/email-otp/send` & `/email-verification` as `browser_oauth_verification_required` while allowing the page to render, disable request interception before detaching kept-open windows, and bound Windows browser close cleanup to 5 seconds.
+- Prevented `runAutoJsonJob` from blocking completion on post-batch mother eviction locks when no account succeeded or a maintenance cycle holds the lock (`skipIfBusy: true`).
+- Fixed modal dialogs overflowing small viewports by adding vertical scrolling (`max-height: calc(100dvh - 40px); overflow-y: auto`) to `.modal` and updated the Free Accounts login-method header to display active local Chrome/Edge mode.
+
 ## 0.2.4 - 2026-12-11
 
 - Added per-Team `autoPromoteJoinedMembers` toggle and one-click batch owner promotion (`POST /api/mothers/:id/promote-members`) in Team detail modal so joined child accounts can be promoted to `account-owner` automatically (during auto-JSON, join, and refill) or manually.

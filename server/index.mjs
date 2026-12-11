@@ -22,6 +22,7 @@ import { currentSeatQuantity, normalizeBillingPreview } from './billing-preview.
 import { clearQuotaKickDelay, normalizeDelayedKickMinutes, quotaKickDelayDue, updateQuotaKickDelay } from './quota-kick-delay.mjs';
 import { createDashboardAuth } from './dashboard-auth.mjs';
 import { DEFAULT_ROXY_CONFIG, RoxyBrowserError, createRoxyApiClient, deleteClosedRoxyProfile, normalizeRoxyConfig, openRoxyBrowserSession, publicRoxyConfig, resolveRoxyAccountProfile, resolveRoxyPoolProfile, roxyProxyInfo } from './roxy-browser.mjs';
+import { DEFAULT_LOCAL_BROWSER_CONFIG, LocalBrowserError, detectLocalBrowsers, normalizeLocalBrowserConfig, openLocalBrowserSession, publicLocalBrowserConfig, resolveLocalBrowserExecutablePath } from './local-browser.mjs';
 import { completeBrowserOAuth } from './openai-browser-login.mjs';
 import { buildAccountExportCandidates, selectAccountExports } from './account-exports.mjs';
 import { createConcurrencyQueue } from './concurrency-queue.mjs';
@@ -72,6 +73,7 @@ const emptyState = {
       sub2apis: [],
       mailbox: { serviceType: 'manual', endpoint: '', apiKey: '', enabled: false },
       roxy: { ...DEFAULT_ROXY_CONFIG, profiles: [] },
+      localBrowser: { ...DEFAULT_LOCAL_BROWSER_CONFIG },
     },
     proxy: { enabled: false, strategy: 'failover', timeoutMs: 15000, maxRetries: 2,
       localProxyEnabled: false, localProxyUrl: 'http://127.0.0.1:7897', entries: [] },
@@ -106,6 +108,11 @@ async function loadState() {
             try {
               return normalizeRoxyConfig(parsed.settings?.integrations?.roxy || {}, { ...DEFAULT_ROXY_CONFIG, profiles: [] });
             } catch { return structuredClone(emptyState.settings.integrations.roxy); }
+          })(),
+          localBrowser: (() => {
+            try {
+              return normalizeLocalBrowserConfig(parsed.settings?.integrations?.localBrowser || {}, { ...DEFAULT_LOCAL_BROWSER_CONFIG });
+            } catch { return structuredClone(emptyState.settings.integrations.localBrowser); }
           })(),
         },
         proxy: {
@@ -1478,6 +1485,7 @@ function publicState({ includeHistory = true } = {}) {
       sub2apis: safeSub2Apis,
       mailbox: { serviceType: integrations.mailbox?.serviceType || 'manual', endpoint: integrations.mailbox?.endpoint || '', enabled: integrations.mailbox?.enabled === true, apiKeySet: Boolean(integrations.mailbox?.apiKey) },
       roxy: publicRoxyConfig(integrations.roxy),
+      localBrowser: publicLocalBrowserConfig(integrations.localBrowser),
     },
     proxy: publicProxySettings(state.settings),
   };
@@ -4206,7 +4214,17 @@ const roxyAuthorizationFailureCleanup = new WeakMap();
 function roxyConcurrency(config = state.settings.integrations?.roxy) {
   return Math.min(config?.concurrency || 1, config?.profileMode === 'pooled' ? config.poolSize || 3 : 3);
 }
+function localBrowserConcurrency(config = state.settings.integrations?.localBrowser) {
+  const value = Number(config?.concurrency);
+  return Number.isInteger(value) && value >= 1 && value <= 3 ? value : 1;
+}
+function activeBrowserBackend() {
+  if (state.settings.integrations?.roxy?.enabled === true) return 'roxy';
+  if (state.settings.integrations?.localBrowser?.enabled === true) return 'local_browser';
+  return 'protocol';
+}
 const roxyBrowserQueue = createConcurrencyQueue(() => roxyConcurrency());
+const localBrowserQueue = createConcurrencyQueue(() => localBrowserConcurrency());
 const activeRoxyPoolSlots = new Set();
 const roxyCleanupBlocks = new Map();
 let roxyProfileCleanupJobs = 0;
@@ -4400,7 +4418,7 @@ async function runChildBrowserAuthorization(child, { browserLogin, callbackUrl, 
     }
     return await withChildAuthorizationNetwork(child, browserLogin, async () => finalizeLogin(await operation(automaticBrowserOptions(child, browserLogin))));
   } catch (error) {
-    if (!(error instanceof RoxyBrowserError)) throw error;
+    if (!(error instanceof RoxyBrowserError) && !(error instanceof LocalBrowserError)) throw error;
     return finalizeLogin({ ok: false, status: error.status, code: error.code, message: error.message, browserRequired: true, needsInput: true });
   }
 }
@@ -4508,6 +4526,19 @@ async function switchRoxyAuthorizationProxy(child, network, attempted) {
 }
 
 function childLoginConfiguration(child) {
+  const backend = activeBrowserBackend();
+  if (backend === 'local_browser') {
+    const localBrowser = state.settings.integrations?.localBrowser || DEFAULT_LOCAL_BROWSER_CONFIG;
+    return createHash('sha256').update(JSON.stringify({
+      backend: 'local_browser',
+      browser: localBrowser.browser || 'auto',
+      executablePath: localBrowser.executablePath || '',
+      headless: localBrowser.headless === true,
+      proxyEnabled: state.settings.proxy?.enabled === true,
+      localProxyEnabled: state.settings.proxy?.localProxyEnabled === true,
+      localProxyUrl: state.settings.proxy?.localProxyEnabled ? state.settings.proxy.localProxyUrl : '',
+    })).digest('hex');
+  }
   const roxy = state.settings.integrations?.roxy;
   if (!roxy?.enabled) return 'protocol';
   const profile = roxy.profiles.find((entry) => entry.childId === child.id);
@@ -4533,14 +4564,55 @@ async function acquireChildAuth(child, options = {}) {
   }
 }
 
+function selectLocalBrowserProxyUrl(child) {
+  const proxy = state.settings.proxy || {};
+  if (proxy.enabled === true && Array.isArray(proxy.entries)) {
+    const enabledEntries = proxy.entries.filter((entry) => entry?.url && entry.enabled !== false);
+    if (enabledEntries.length) {
+      if (proxy.strategy === 'round_robin') {
+        const hash = createHash('sha256').update(String(child?.id || child?.email || '')).digest()[0] || 0;
+        return enabledEntries[hash % enabledEntries.length].url;
+      }
+      return enabledEntries[0].url;
+    }
+  }
+  return '';
+}
+
 function automaticBrowserOptions(child, browserLogin) {
-  // Browser automation is opt-in through the saved Roxy switch. Without
-  // Roxy, the original protocol login remains the default authorization path.
-  if (!browserLogin || state.settings.integrations?.roxy?.enabled !== true) return { browserLogin: false, protocolOnly: true };
+  const backend = activeBrowserBackend();
+  if (!browserLogin || backend === 'protocol') return { browserLogin: false, protocolOnly: true, backend: 'protocol' };
+  if (backend === 'local_browser') {
+    return {
+      browserLogin: true,
+      protocolOnly: false,
+      backend: 'local_browser',
+      allowLocalAuthorizationFallback: true,
+      browserOAuth: (options) => localBrowserQueue.run(async () => {
+        const config = structuredClone(state.settings.integrations?.localBrowser || DEFAULT_LOCAL_BROWSER_CONFIG);
+        const proxyUrl = selectLocalBrowserProxyUrl(child);
+        const localProxyUrl = state.settings.proxy?.localProxyEnabled === true ? String(state.settings.proxy.localProxyUrl || '') : '';
+        return await completeBrowserOAuth({
+          ...options,
+          startProgressPhase: 'browser_start',
+          startProgressMessage: `正在启动本机 ${config.browser === 'edge' ? 'Edge' : config.browser === 'chrome' ? 'Chrome' : 'Chrome/Edge'} 隔离窗口`,
+          leftOpenMessage: '本次授权未完成，已保留本机浏览器窗口，请查看官方提示后手动处理',
+          cleanupFailedMessage: '本机浏览器窗口关闭未完成，请手动关闭后重试',
+          acquireSession: ({ timeoutMs }) => openLocalBrowserSession({
+            config,
+            proxyUrl,
+            localProxyUrl,
+            timeoutMs,
+          }),
+        });
+      }),
+    };
+  }
   const network = authorizationNetwork.getStore();
   return {
     browserLogin: true,
     protocolOnly: false,
+    backend: 'roxy',
     allowLocalAuthorizationFallback: true,
     browserOAuth: (options) => runRoxyQueued(async () => {
       const execution = autoJsonExecution.getStore() || roxyExecution.getStore() || {};
@@ -4637,7 +4709,7 @@ function automaticBrowserOptions(child, browserLogin) {
 }
 
 function retryWithChangedLoginBackend(child, workspaceId = '') {
-  const currentBackend = state.settings.integrations?.roxy?.enabled === true ? 'roxy' : 'protocol';
+  const currentBackend = activeBrowserBackend();
   let previousBackend = workspaceId ? child.teamLoginBackends?.[workspaceId] : child.loginBackend;
   const login = workspaceId ? teamLoginFor(child, workspaceId) : {
     code: child.loginErrorCode, status: child.loginStatus, browserRequired: child.loginBrowserRequired,
@@ -4648,8 +4720,9 @@ function retryWithChangedLoginBackend(child, workspaceId = '') {
   if (!previousBackend && (/^(browser_|roxy_)/.test(session?.phase || '')
     || /^browser_oauth_/.test(login?.code || ''))) previousBackend = 'legacy_browser';
   const previousConfiguration = workspaceId ? child.teamLoginConfigurations?.[workspaceId] : child.loginConfiguration;
-  const configurationChanged = currentBackend === 'roxy' && previousBackend === 'roxy'
-    && (previousConfiguration ? previousConfiguration !== childLoginConfiguration(child) : state.settings.integrations.roxy.useProxyPool === true);
+  const configurationChanged = ((currentBackend === 'roxy' && previousBackend === 'roxy')
+    || (currentBackend === 'local_browser' && previousBackend === 'local_browser'))
+    && (previousConfiguration ? previousConfiguration !== childLoginConfiguration(child) : state.settings.integrations.roxy?.useProxyPool === true);
   if (!configurationChanged && (previousBackend === currentBackend || (!previousBackend && currentBackend === 'protocol'))) return false;
   // Changing login mode permits one attempt in that mode. Persisted backend
   // metadata then pauses repeat challenges; OTP/password/phone errors stay paused.
@@ -4745,7 +4818,7 @@ async function acquireChildAuthInternal(child, { refresh = false, verificationCo
   return runChildBrowserAuthorization(child, { browserLogin,
     callbackUrl: completedCallback || pendingOAuthCallback(authSession), onProgress }, async (browserOptions) => {
   if (!completedCallback) {
-    child.loginBackend = browserOptions.browserLogin ? 'roxy' : 'protocol';
+    child.loginBackend = browserOptions.backend || (browserOptions.browserLogin ? 'roxy' : 'protocol');
     child.loginConfiguration = childLoginConfiguration(child);
   }
   return loginFreeAccount({
@@ -4925,7 +4998,7 @@ async function acquireTeamAuthInternal(mother, child, { verificationCode = '', c
     callbackUrl: completedCallback || pendingOAuthCallback(compatibleSession), onProgress }, async (browserOptions) => {
   if (!completedCallback) {
     if (!child.teamLoginBackends || typeof child.teamLoginBackends !== 'object' || Array.isArray(child.teamLoginBackends)) child.teamLoginBackends = {};
-    child.teamLoginBackends[workspaceId] = browserOptions.browserLogin ? 'roxy' : 'protocol';
+    child.teamLoginBackends[workspaceId] = browserOptions.backend || (browserOptions.browserLogin ? 'roxy' : 'protocol');
     if (!child.teamLoginConfigurations || typeof child.teamLoginConfigurations !== 'object' || Array.isArray(child.teamLoginConfigurations)) child.teamLoginConfigurations = {};
     child.teamLoginConfigurations[workspaceId] = childLoginConfiguration(child);
   }
@@ -5104,7 +5177,7 @@ function activeTeamAuthBackoff(child, teamId) {
 }
 
 function acquireTeamJson(mother, child, { verificationCode = '', callbackUrl = '', browserLogin = true, onProgress = () => {} } = {}) {
-  browserLogin = browserLogin && state.settings.integrations?.roxy?.enabled === true;
+  browserLogin = browserLogin && activeBrowserBackend() !== 'protocol';
   const callbackFailure = explicitOAuthCallbackFailure(child?.teamAuthSessions?.[mother?.accountId], callbackUrl);
   if (callbackFailure) return Promise.resolve({ ...callbackFailure, child: child ? publicChild(child, mother?.team) : undefined });
   if (pendingOAuthCallback(child?.teamAuthSessions?.[mother?.accountId], callbackUrl)) {
@@ -6688,8 +6761,9 @@ async function runAutoJsonJob(job) {
           ? { mother: findMother(job.motherId) || { id: job.motherId, accountId: job.workspaceId } } : {}));
       }
     }, job.concurrency);
-    addHistory('自动获取 JSON', `处理 ${job.ids.length} 个 ${job.scope === 'team' ? 'Team' : 'Free'} 账号，成功 ${job.results.filter((result) => result.status === 'ready').length} 个，需要手动处理 ${job.results.filter((result) => result.status === 'needs_attention').length} 个`, job.results.every((result) => result.status === 'ready') ? 'success' : 'partial');
-    if (job.scope === 'team' && job.motherId) {
+    const readyCount = job.results.filter((result) => result.status === 'ready').length;
+    addHistory('自动获取 JSON', `处理 ${job.ids.length} 个 ${job.scope === 'team' ? 'Team' : 'Free'} 账号，成功 ${readyCount} 个，需要手动处理 ${job.results.filter((result) => result.status === 'needs_attention').length} 个`, job.results.every((result) => result.status === 'ready') ? 'success' : 'partial');
+    if (job.scope === 'team' && job.motherId && readyCount > 0) {
       const mother = findMother(job.motherId);
       if (mother && mother.autoEvictOriginalMother === true && !mother.originalMotherEvictedAt) {
         await withTeamMaintenanceLock(mother.id, 'auto_json_mother_eviction', async () => {
@@ -6704,7 +6778,7 @@ async function runAutoJsonJob(job) {
           } else if (!eviction.skipped) {
             appendAutoJsonLog(job, null, 'mother_eviction', 'warning', eviction.message || '原母号未能自动移出', Number(eviction.upstreamStatus) || null);
           }
-        }).catch(() => {});
+        }, { skipIfBusy: true }).catch(() => {});
       }
     }
     await persist();
@@ -6769,8 +6843,11 @@ function startAutoJsonJob(body) {
     if (!complete) return { status: 409, payload: { message: 'auto_json_jobs_busy' } };
     autoJsonJobs.delete(complete[0]);
   }
-  const concurrency = state.settings.integrations?.roxy?.enabled
-    ? roxyConcurrency() : normalizeConcurrency(state.settings.concurrency);
+  const concurrency = activeBrowserBackend() === 'roxy'
+    ? roxyConcurrency()
+    : activeBrowserBackend() === 'local_browser'
+      ? localBrowserConcurrency()
+      : normalizeConcurrency(state.settings.concurrency);
   const job = { id: randomUUID(), key, ids, scope, motherId: mother?.id || null, workspaceId, retryFailed, retryJobId, retryAccount, status: 'queued', concurrency, createdAt: now(), finishedAt: null, results: [], logs: [], logSequence: 0 };
   if (retrySource) {
     retrySource.retriedIds ||= new Set();
@@ -8651,10 +8728,32 @@ async function handleApi(req, res, url) {
           return sendJson(res, 409, { code: 'roxy_profile_busy', message: '账号授权正在运行，请等待任务结束后修改 Roxy 配置' });
         }
         current.roxy = bindRoxyProxyProfiles(nextRoxy);
+        if (current.roxy.enabled && !Object.hasOwn(body, 'localBrowser') && current.localBrowser?.enabled) {
+          current.localBrowser = { ...current.localBrowser, enabled: false };
+        }
       } catch (error) {
         state.settings.integrations = integrationBefore;
         const status = Number(error?.status) >= 400 && Number(error?.status) < 500 ? error.status : 400;
         return sendJson(res, status, { code: error?.code || 'roxy_config_invalid', message: error?.message || 'Roxy 配置无效' });
+      }
+    }
+    if (Object.hasOwn(body, 'localBrowser')) {
+      try {
+        if (!body.localBrowser || typeof body.localBrowser !== 'object' || Array.isArray(body.localBrowser)) {
+          throw new LocalBrowserError('local_browser_config_invalid', { status: 400 });
+        }
+        const nextLocalBrowser = normalizeLocalBrowserConfig(body.localBrowser, current.localBrowser || { ...DEFAULT_LOCAL_BROWSER_CONFIG });
+        if (nextLocalBrowser.enabled) {
+          await resolveLocalBrowserExecutablePath(nextLocalBrowser);
+        }
+        current.localBrowser = nextLocalBrowser;
+        if (current.localBrowser.enabled && !Object.hasOwn(body, 'roxy') && current.roxy?.enabled) {
+          current.roxy = { ...current.roxy, enabled: false };
+        }
+      } catch (error) {
+        state.settings.integrations = integrationBefore;
+        const status = Number(error?.status) >= 400 && Number(error?.status) < 600 ? error.status : 400;
+        return sendJson(res, status, { code: error?.code || 'local_browser_config_invalid', message: error?.message || '本机浏览器配置无效' });
       }
     }
     if (Array.isArray(body.sub2apis)) {
@@ -8715,6 +8814,34 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: results.every((result) => result.released),
       deleted: results.filter((result) => result.deleted).length, results,
       state: publicState({ includeHistory: false }) });
+  }
+  if (method === 'POST' && url.pathname === '/api/integrations/local-browser/check') {
+    try {
+      const current = state.settings.integrations?.localBrowser || { ...DEFAULT_LOCAL_BROWSER_CONFIG };
+      const input = body.localBrowser && typeof body.localBrowser === 'object' ? { ...body.localBrowser } : {};
+      const config = normalizeLocalBrowserConfig({ ...input, enabled: false }, current);
+      const browsers = await detectLocalBrowsers();
+      let resolvedPath = '';
+      try {
+        resolvedPath = await resolveLocalBrowserExecutablePath(config);
+      } catch (error) {
+        return sendJson(res, error?.status || 503, {
+          ok: false,
+          code: error?.code || 'local_browser_not_found',
+          message: error?.message || '未找到可用的本机 Chrome 或 Edge 浏览器',
+          browsers,
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        browsers,
+        resolvedPath,
+        message: `检测到可用本机浏览器：${resolvedPath}`,
+      });
+    } catch (error) {
+      const safe = error instanceof LocalBrowserError ? error : new LocalBrowserError('local_browser_config_invalid', { status: 400 });
+      return sendJson(res, safe.status, { ok: false, code: safe.code, message: safe.message });
+    }
   }
   if (method === 'POST' && url.pathname === '/api/integrations/roxy/check') {
     try {
@@ -8793,7 +8920,10 @@ async function handleApi(req, res, url) {
         await persist();
         return sendJson(res, 200, publicState({ includeHistory: false }));
       }
-      if (body.defaultSeatType !== undefined) {
+      const shouldSyncDefaultSeatTypeOnCreate = body.defaultSeatType !== undefined
+        && configuredTeamId(mother)
+        && (Boolean(teamManagerContext(mother)) || normalizeDefaultSeatType(body.defaultSeatType) !== 'default');
+      if (shouldSyncDefaultSeatTypeOnCreate) {
         const remote = await setWorkspaceDefaultSeatType(mother, configuredTeamId(mother), body.defaultSeatType);
         if (!remote.ok) return sendJson(res, remote.status || 502, { message: 'default_seat_type_update_failed', detail: remote.message, upstreamStatus: remote.status || null });
       }
